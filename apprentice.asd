@@ -5,7 +5,8 @@
   :description "Library for fusing frontier and local coding agents."
   :author "Sai Karnati"
   :license "Apache 2"
-  :depends-on (#:uiop #:cl-json #:bordeaux-threads)
+  :depends-on (#:uiop #:cl-json #:bordeaux-threads #:croatoan
+		      #:3bmd #:3bmd-ext-code-blocks)
   :components ((:file "package")
 	       (:file "state")
 	       (:file "prompts")
@@ -19,4 +20,5 @@
 	       (:file "model")
 	       (:file "loop")
 	       (:file "conversations")
-	       (:file "apprentice")))
+	       (:file "apprentice")
+	       (:file "tui")))

@@ -34,11 +34,12 @@
 				    :test #'string=))
 			  *subagent-tools*)))
     (note-subagent-call)
-    (bt:with-lock-held (*trace-lock*)
-      (format t "~&⇢ subagent (~a, ~(~a~) loop, ~a turns): ~a~%"
-	      (model-name *subagent-model*) *subagent-loop*
-	      (or turns *subagent-max-turns*) task)
-      (finish-output))
+    (when *show-tool-calls*
+      (bt:with-lock-held (*trace-lock*)
+        (format t "~&⇢ subagent (~a, ~(~a~) loop, ~a turns): ~a~%"
+	        (model-name *subagent-model*) *subagent-loop*
+	        (or turns *subagent-max-turns*) task)
+        (finish-output)))
     (destructuring-bind (content msgs)
 	(funcall (resolve-loop *subagent-loop*) task
 		 :model *subagent-model*
@@ -71,7 +72,8 @@
 	     (kit     *subagent-tools*)
 	     (lp      *subagent-loop*)
 	     (prompt  *subagent-prompt*)
-	     (turns*  *subagent-max-turns*))
+	     (turns*  *subagent-max-turns*)
+	     (show    *show-tool-calls*))
 	 (loop for start from 0 below n by *max-parallel-subagents*
 	       do (mapc
 		   #'bt:join-thread
@@ -88,7 +90,8 @@
 				    (*subagent-tools*     kit)
 				    (*subagent-loop*      lp)
 				    (*subagent-prompt*    prompt)
-				    (*subagent-max-turns* turns*))
+				    (*subagent-max-turns* turns*)
+				    (*show-tool-calls*    show))
 				(setf (aref results i)
 				      (handler-case
 					  (run-subagent-1 (aref vec i) limit turns)

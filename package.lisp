@@ -24,10 +24,9 @@
    #:load-env
    #:list-env
    ;; Scratch Extensions
-   #:scratch-path
    #:compile-scratch
    ;; Tools
-   #:*eval-lisp-tool*
+   #:toggle-tool-calls
    ;; Models
    #:available-models
    #:model
@@ -48,8 +47,9 @@
    #:available-loops
    #:current-loop
    #:set-loop
-   #:resolve-loop
    ;; Options
    #:options
    #:add-option
-   #:clear-options))
+   #:clear-options
+   ;; TUI
+   #:start-tui))

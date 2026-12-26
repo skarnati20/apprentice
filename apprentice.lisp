@@ -642,6 +642,16 @@
 (defun set-preview-limit (val)
   (setf *preview-limit* val))
 
+(defvar *show-tool-calls* t
+  "When non-NIL, print tool call traces as tools run.")
+
+(defun toggle-tool-calls (&optional (state nil state-supplied-p))
+  "Toggle displaying tool calls, or explicitly set it when STATE is provided."
+  (setf *show-tool-calls*
+        (if state-supplied-p (not (null state)) (not *show-tool-calls*)))
+  (format t "~&Tool call display: ~:[OFF~;ON~]~%" *show-tool-calls*)
+  *show-tool-calls*)
+
 (defun show-turns (&rest specs)
   "Print the turns of the current conversation named by SPECS, or every turn when
    given none. A spec is an index or an inclusive range, (LO . HI) or

@@ -388,3 +388,11 @@
         (setf (uiop:getenv name) val))))
   (format t "~&Loaded ~a environment variable~:p.~%" (length data))
   data)
+
+
+;;;; TUI
+
+
+(defun parse-markdown (text)
+  (let ((3bmd-code-blocks:*code-blocks* t))
+    (3bmd-grammar:parse-doc text)))

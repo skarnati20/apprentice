@@ -39,9 +39,10 @@
 	 (args   (tool-call-args call))
 	 (result (handler-case (tool-output name args tools)
 		   (error (e) (format nil "Tool ~a failed: ~a" name e)))))
-    (bt:with-lock-held (*trace-lock*)
-      (format out "~&→ ~a ~s~%~a~%" name args result)
-      (finish-output out))
+    (when *show-tool-calls*
+      (bt:with-lock-held (*trace-lock*)
+        (format out "~&→ ~a ~s~%~a~%" name args result)
+        (finish-output out)))
     (list (tool-call-id call) name result)))
 
 (defun run-calls (calls tools)
@@ -57,7 +58,8 @@
 	     (anchor  *anchor-dir*)
 	     (anchors *anchors*)
 	     (model   *subagent-model*)
-	     (kit     *subagent-tools*))
+	     (kit     *subagent-tools*)
+	     (show    *show-tool-calls*))
 	(loop for start from 0 below n by *max-parallel-calls*
 	      do (mapc
 		  #'bt:join-thread
@@ -71,7 +73,8 @@
 				   (*anchor-dir*     anchor)
 				   (*anchors*        anchors)
 				   (*subagent-model* model)
-				   (*subagent-tools* kit))
+				   (*subagent-tools* kit)
+				   (*show-tool-calls* show))
 			       (setf (aref results i)
 				     (call-triple (aref vec i) tools out))))
 			   :name "apprentice-tool-call")))))

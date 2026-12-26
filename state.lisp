@@ -13,6 +13,7 @@
 (defvar *loop* :standard)
 (defvar *options* nil)
 (defvar *preview-limit* 100)
+(defvar *show-tool-calls* t)
 
 (defvar *subagent-model*)
 (defvar *subagent-tools*)
