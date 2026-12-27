@@ -3,254 +3,238 @@
 (in-package :apprentice)
 
 
-(defun set-input-bindings (field)
-  (crt:bind field #\Rubout #'crt:delete-previous-char)
-  (crt:bind field #\Backspace #'crt:delete-previous-char)
-  (crt:bind field #\newline #'crt:accept)
-  (crt:bind field :escape #'crt:cancel))
-
-(defmacro refresh-elements (ls)
-  `(progn
-     ,@(loop for l in ls
-	     collect `(crt:refresh ,l))))
+;;;; TUI Abstractions
 
 
-;;;; Formatting
+;; Modals
 
 
-(defun render-tag-node (tag body out-win &key attrs fg in-list)
-  (cond
-    ((string= (symbol-name tag) "CODE-BLOCK")
-     (let ((lang (getf body :lang))
-           (content (getf body :content)))
-       (when (and lang (plusp (length lang)))
-         (crt:add-string out-win (format nil "  [~a]~%" lang)
-                         :attributes '(:dim) :fgcolor :white))
-       (dolist (line (uiop:split-string (or content "") :separator '(#\Newline)))
-         (crt:add-string out-win (format nil "  ~a~%" line) :fgcolor :green))
-       (crt:add-string out-win (format nil "~%"))))
-    (t
-     (case tag
-       (:heading
-        (let ((level (getf body :level 1))
-              (contents (getf body :contents)))
-          (crt:add-string out-win
-                          (format nil "~%~a " (make-string (min (max level 1) 6) :initial-element #\#))
-                          :attributes '(:bold) :fgcolor :cyan)
-          (render-markdown contents out-win :attrs '(:bold) :fg :cyan)
-          (crt:add-string out-win (format nil "~%~%"))))
+(defun make-modal-keymap (&optional (parent nil))
+  (if parent
+      (make-instance 'crt:keymap :parent parent)
+      (make-instance 'crt:keymap)))
 
-       (:paragraph
-        (render-markdown body out-win :attrs attrs :fg fg :in-list in-list)
-        (unless in-list
-          (crt:add-string out-win (format nil "~%~%"))))
+(defstruct modal
+  id
+  window
+  (keymap (make-modal-keymap))
+  (text-p nil)
+  (activatable-p t)
+  data
+  render-fn
+  geometry-fn)
 
-       (:plain
-        (render-markdown body out-win :attrs attrs :fg fg :in-list in-list)
-        (unless in-list
-          (crt:add-string out-win (format nil "~%"))))
+(defun add-modal-binding (modal keybind fn)
+  (let ((keymap (modal-keymap modal)))
+    (crt:bind keymap keybind fn)))
 
-       (:strong
-        (render-markdown body out-win :attrs (adjoin :bold attrs) :fg fg :in-list in-list))
+(defun find-modal (id modals)
+  (find id modals :key #'modal-id))
 
-       (:emph
-        (render-markdown body out-win :attrs (adjoin :underline attrs) :fg fg :in-list in-list))
+(defun current-modal (modals)
+  (first modals))
 
-       (:code
-        (render-markdown body out-win :attrs attrs :fg :yellow :in-list in-list))
+(defun push-modal (modal modals)
+  (cons modal modals))
 
-       (:verbatim
-        (dolist (line (uiop:split-string (or (first body) "") :separator '(#\Newline)))
-          (crt:add-string out-win (format nil "  ~a~%" line) :fgcolor :green))
-        (crt:add-string out-win (format nil "~%")))
+(defun pop-modal (modals)
+  (when modals
+    (let ((top (car modals)))
+      (when (and top (modal-window top))
+        (ignore-errors (close (modal-window top))))
+      (cdr modals))))
 
-       (:bullet-list
-        (dolist (item body)
-          (crt:add-string out-win "  • " :fgcolor :cyan)
-          (render-markdown (cdr item) out-win :attrs attrs :fg fg :in-list t)
-          (crt:add-string out-win (format nil "~%")))
-        (crt:add-string out-win (format nil "~%")))
+(defun switch-modal-to (id modals)
+  (let ((target (find-modal id modals)))
+    (if (and target (modal-activatable-p target))
+        (cons target (remove target modals))
+        modals)))
 
-       (:counted-list
-        (loop for item in body
-              for i from 1 do
-                (crt:add-string out-win (format nil "  ~d. " i) :fgcolor :cyan)
-                (render-markdown (cdr item) out-win :attrs attrs :fg fg :in-list t)
-                (crt:add-string out-win (format nil "~%")))
-        (crt:add-string out-win (format nil "~%")))
+(defun cycle-modal (modals)
+  (if (or (null modals) (null (cdr modals)))
+      modals
+      (let ((rotated (append (cdr modals) (list (car modals)))))
+        (loop repeat (length rotated)
+              until (modal-activatable-p (car rotated))
+              do (setf rotated (append (cdr rotated) (list (car rotated)))))
+        rotated)))
 
-       (:block-quote
-        (crt:add-string out-win "│ " :attributes '(:dim) :fgcolor :cyan)
-        (render-markdown body out-win :attrs (adjoin :dim attrs) :fg fg :in-list in-list))
+(defun close-modals (modals)
+  (dolist (m modals)
+    (when (and m (modal-window m))
+      (ignore-errors (close (modal-window m))))))
 
-       (:explicit-link
-        (render-markdown (getf body :label) out-win
-                         :attrs (adjoin :underline attrs) :fg :blue)
-        (when (getf body :source)
-          (crt:add-string out-win (format nil " (~a)" (getf body :source))
-                          :attributes '(:dim))))
-
-       (:image
-        (let ((inner (first body)))
-          (when (consp inner)
-            (render-markdown (getf (cdr inner) :label) out-win :attrs attrs :fg fg))))
-
-       (:horizontal-rule
-        (crt:add-string out-win (format nil "────────────────────~%~%")
-                        :attributes '(:dim)))
-
-       (:line-break
-        (crt:add-string out-win (format nil "~%")))
-
-       (otherwise
-        (render-markdown body out-win :attrs attrs :fg fg :in-list in-list))))))
-
-(defun render-markdown (node out-win &key attrs fg in-list)
-  (cond
-    ((null node) nil)
-    ((stringp node)
-     (crt:add-string out-win node :attributes attrs :fgcolor fg))
-    ((consp node)
-     (if (symbolp (car node))
-         (render-tag-node (car node) (cdr node) out-win :attrs attrs :fg fg :in-list in-list)
-         (dolist (item node)
-           (render-markdown item out-win :attrs attrs :fg fg :in-list in-list))))
-    (t
-     (crt:add-string out-win (format nil "~a" node) :attributes attrs :fgcolor fg))))
-
-(defun format-model-output (output out-win)
-  (let* ((text (cond
-                 ((null output) "")
-                 ((stringp output) output)
-                 (t (format nil "~a" output)))))
-    (when (plusp (length text))
-      (handler-case
-          (let ((nodes (parse-markdown text)))
-            (crt:add-string out-win (format nil "~%"))
-            (render-markdown nodes out-win))
-        (error ()
-          (crt:add-string out-win (format nil "~%~a~%" text))))
-      (refresh-elements (out-win)))))
-
-(defun status-string ()
-  (format nil "Model: ~a | Loop: ~a | Anchor Dir: ~a"
-	  (model)
-	  (current-loop)
-	  *anchor-dir*))
+(defun redraw-modals (scr modals)
+  (let ((active (current-modal modals)))
+    ;; Render inactive modals first
+    (dolist (modal modals)
+      (when (and (modal-render-fn modal)
+                 (not (eq modal active)))
+        (funcall (modal-render-fn modal) modal scr modals)))
+    ;; Render active modal last so curses leaves cursor in active window
+    (when (and active (modal-render-fn active))
+      (funcall (modal-render-fn active) active scr modals))))
 
 
-;;;; Input Handling
+;; Orchestration
 
 
-(defun exported-slash-functions ()
-  (let ((fns nil))
-    (do-external-symbols (sym :apprentice)
-      (when (and (fboundp sym)
-		 (not (macro-function sym)))
-	(push sym fns)))
-    (sort fns #'string< :key #'symbol-name)))
+(defparameter *pending-keymap* nil)
 
-(defun handle-help (&optional (command nil))
-  (declare (ignore command))
-  nil)
+(defun find-handler-for-key (keymap key)
+  (let* ((target-map (or *pending-keymap* keymap))
+         (key-spec (if (keywordp key) (crt:make-key :name key) key))
+         (handler (or (crt::get-event-handler target-map key-spec)
+                      (and (characterp key)
+                           (crt::get-event-handler target-map key)))))
+    (cond
+      ((typep handler 'crt:keymap)
+       (setf *pending-keymap* handler)
+       :prefix)
+      (handler
+       (setf *pending-keymap* nil)
+       handler)
+      (t
+       (setf *pending-keymap* nil)
+       nil))))
 
-(defun trim-input (input)
-  (string-trim '(#\Space #\Tab #\Newline) input))
+(declaim (ftype function input-insert-char create-input-modal create-output-modal create-status-modal))
 
-(defun is-calling-function (input)
-  (and (plusp (length input))
-       (char= (char input 0) #\/)))
+(defun dispatch-event (scr active modals)
+  (let* ((win (modal-window active))
+         (ev (crt:get-wide-event (or win scr))))
+    (when ev
+      (let ((key (if (typep ev 'crt:event) (crt:event-key ev) ev)))
+        (when key
+          (let ((handler (find-handler-for-key (modal-keymap active) key)))
+            (cond
+              ((eq handler :prefix)
+               nil)
+              (handler
+               (funcall handler active modals))
+              ((and (eq (modal-id active) :input)
+                    (characterp key)
+                    (graphic-char-p key))
+               (input-insert-char active key))
+              (t nil))))))))
 
-(defun eval-slash-function (line)
-  (let* ((line-split (remove "" (uiop:split-string (trim-input line) :separator " ")
-                             :test #'string=))
-         (fn-name (string-left-trim '(#\/) (first line-split))))
-    (multiple-value-bind (fn status)
-        (find-symbol (string-upcase fn-name) :apprentice)
-      (if (and fn
-               (eq status :external)
-               (fboundp fn)
-               (not (macro-function fn)))
-          (apply fn (cdr line-split))
-          (error "Unknown function: ~a" fn-name)))))
-
-(defun handle-input (input out-win)
-  (when (plusp (length input))
-    (format out-win "~%> ~a~%" input)
-    (crt:refresh out-win)
-    (handler-case
-        (let* ((trimmed (trim-input input))
-               (is-function (is-calling-function trimmed))
-               (result nil)
-               (output (with-output-to-string (*standard-output*)
-                         (if is-function
-                             (setf result (eval-slash-function trimmed))
-                             (chat input))))
-               (reply (if (and is-function (zerop (length output)))
-                          (format nil "~a" result)
-                          output)))
-          (format-model-output reply out-win))
-      (error (e)
-        (format out-win "~%[Error: ~a]~%" e)))
-    (refresh-elements (out-win))))
+(defun run-loop (scr modals)
+  (redraw-modals scr modals)
+  (loop
+    (let ((active (current-modal modals)))
+      (unless active (return))
+      (let ((action (catch 'modal-action
+                      (dispatch-event scr active modals))))
+        (cond
+          ((eq action :exit)
+           (return))
+          ((eq action :switch-modal)
+           (setf modals (cycle-modal modals)))
+          ((consp action)
+           (setf modals action))
+          (t nil))))
+    (redraw-modals scr modals)))
 
 
-;;;; Visual State
+;; Commands
 
 
-(defun update-visual-state (out-win in-win status-win)
-  (declare (ignore out-win in-win))
-  (crt:clear status-win)
-  (crt:add-string status-win (status-string) :y 0 :x 0)
-  (refresh-elements (status-win)))
+(defparameter *commands* nil)
+
+(defstruct command
+  name
+  fn)
+
+(defun find-command (name &optional (commands-ls *commands*))
+  (when name
+    (let ((str (string-downcase (string-trim '(#\/ #\Space) (string name)))))
+      (find str commands-ls :key #'command-name :test #'string=))))
+
+(defun register-command (name fn &optional (commands-ls nil commands-ls-p))
+  (let* ((str (string-downcase (string-trim '(#\/ #\Space) (string name))))
+         (target-list (if commands-ls-p commands-ls *commands*))
+         (existing (find str target-list :key #'command-name :test #'string=))
+         (cmd (make-command :name str :fn fn)))
+    (if existing
+        (setf (command-fn existing) fn)
+        (if commands-ls-p
+            (push cmd commands-ls)
+            (push cmd *commands*)))
+    cmd))
+
+(defun dispatch-command (command &rest args)
+  (let ((cmd (cond
+               ((command-p command) command)
+               (t (find-command command)))))
+    (if cmd
+        (apply (command-fn cmd) args)
+        (format nil "Unknown command: ~a" command))))
+
+
+
+
+;;;; Current TUI Configuration
+
+
+(defparameter *global-keymap* (make-instance 'crt:keymap))
+
+
+;; Add Commands
+
+
+(defparameter *excluded-package-commands*
+  '(start-tui chat tui-chat))
+
+(defun add-default-commands ()
+  (setf *commands* nil)
+  (do-external-symbols (sym :apprentice)
+    (when (and (fboundp sym)
+               (not (macro-function sym))
+               (not (member sym *excluded-package-commands* :test #'string-equal)))
+      (register-command (symbol-name sym) (symbol-function sym))))
+  (register-command "quit" (lambda (&rest args) (declare (ignore args)) (throw 'tui-exit nil)))
+  (register-command "exit" (lambda (&rest args) (declare (ignore args)) (throw 'tui-exit nil)))
+  (register-command "clear" (lambda (&rest args) (declare (ignore args)) "Cleared conversation."))
+  (register-command "help" (lambda (&rest args)
+                             (declare (ignore args))
+                             "Available commands: /quit, /exit, /clear, /model, /set-model, /help ..."))
+  (setf *commands* (sort *commands* #'string< :key #'command-name)))
+
+(add-default-commands)
+
+
+;; Add Global Keybinds
+
+
+(defun set-global-keymap ()
+  (setf (crt:bindings *global-keymap*) nil))
+
+(set-global-keymap)
 
 
 ;;;; Main Entrypoint
 
 
+(defun init-modals (scr)
+  (let* ((h (crt:height scr))
+         (w (crt:width scr))
+         (input-h 3)
+         (status-h 3)
+         (output-h (max 3 (- h input-h status-h)))
+         (out-modal (create-output-modal output-h w 0 0))
+         (in-modal (create-input-modal input-h w output-h 0))
+         (status-modal (create-status-modal status-h w (+ output-h input-h) 0)))
+    (list in-modal out-modal status-modal)))
+
 (defun start-tui ()
   (crt:with-screen (scr :input-echoing nil
                         :cursor-visible t
                         :enable-colors t)
-    (let* ((h (crt:height scr))
-           (w (crt:width scr))
-           (out-win (make-instance 'crt:window
-                                   :height (- h 4)
-                                   :width w
-                                   :position '(0 0)
-                                   :enable-scrolling t))
-           (in-win (make-instance 'crt:window
-                                  :height 1
-                                  :width w
-                                  :position (list (- h 3) 0)
-                                  :enable-function-keys t
-                                  :input-blocking t))
-	   (status-win (make-instance 'crt:window
-				      :height 1
-				      :width w
-				      :position (list (- h 1) 0))))
+    (ignore-errors (crt:set-mouse-event '(:all-mouse-events)))
+    (let ((modals (init-modals scr)))
       (unwind-protect
-	   (progn
-	     (crt:draw-hline scr (- h 4) 0 w nil :fgcolor :white :attributes '(:dim))
-	     (crt:draw-hline scr (- h 2) 0 w nil :fgcolor :white :attributes '(:dim))
-	     
-	     (crt:add-string status-win (status-string) :y 0 :x 0)
-
-	     (refresh-elements (scr status-win))
-	     (let ((field (make-instance 'crt:field
-					 :window in-win
-					 :position '(0 2)
-					 :width (- w 2)
-					 :max-buffer-length 1000)))
-	       (set-input-bindings field)
-	       (loop
-		 (crt:clear in-win)
-		 (crt:add-string in-win "> " :y 0 :x 0)
-		 (crt:reset field)
-		 (let ((accepted (crt:edit field)))
-		   (unless accepted (return))
-		   (let ((input (crt:value field)))
-		     (handle-input input out-win)))
-		 (update-visual-state out-win in-win status-win))))
-        (close in-win)
-        (close out-win)))))
+           (catch 'tui-exit
+             (run-loop scr modals))
+        (ignore-errors (crt:set-mouse-event nil))
+        (stop-current-processing)
+        (close-modals modals)))))
