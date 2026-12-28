@@ -11,7 +11,7 @@
 
 
 (defun tui-chat (prompt &key on-token on-tool-call on-completion)
-  (declare (ignore on-token on-completion))
+  (declare (ignore on-completion))
   (let ((loop-fn (resolve-loop *loop*))
         (convo (ensure-conversation)))
     (if loop-fn
@@ -26,6 +26,7 @@
               (apply loop-fn prompt
                      :history (conversation-chat-history convo)
                      :on-tool-call on-tool-call
+                     :on-token on-token
                      (unwrap-options *options*))
             (setf (conversation-chat-history convo) msgs)
             (setf *chat-history* msgs)
@@ -61,8 +62,8 @@
                         (warnings (string-trim '(#\Space #\Tab #\Newline)
                                                (get-output-stream-string stdout-capture)))
                         (final-reply (if (plusp (length warnings))
-                                         (format nil "*~a*~%~%~a" warnings reply)
-                                         reply)))
+                                         (format nil "*~a*~%~%~a" warnings (or reply ""))
+                                         (or reply ""))))
                    (when on-completion
                      (ignore-errors (funcall on-completion final-reply)))))))
            :name "tui-chat-worker"))))

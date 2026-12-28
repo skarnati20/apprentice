@@ -8,7 +8,10 @@
 
 (defstruct model
   name
-  call-fn)
+  call-fn
+  request-fn
+  parse-fn
+  event-fn)
 
 (defstruct tool-call
   id
@@ -24,11 +27,25 @@
   stop
   raw)
 
+;; Pure per-event wire decoders defined in model-stream.lisp.
+(declaim (ftype function
+		openai-parse-event
+		anthropic-parse-event
+		openai-responses-parse-event
+		gemini-parse-event))
+
 
 ;;;; Model Functions
 
 
+(defun remove-plist-key (plist key)
+  "Return a shallow copy of PLIST with all entries matching KEY removed."
+  (loop for (k v) on plist by #'cddr
+	unless (eq k key)
+	  append (list k v)))
+
 (defun run-model (model msgs tools &rest options)
+  "Call MODEL synchronously (non-streaming) on MSGS and TOOLS."
   (apply (model-call-fn model) msgs tools options))
 
 
@@ -132,13 +149,25 @@
 ;;;; Model Macro
 
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun infer-parse-event-form (parse-form)
+    "If :PARSE-EVENT is omitted in DEFMODEL, infer the pure SSE event decoder for known wire formats."
+    (when (and (consp parse-form) (symbolp (car parse-form)))
+      (case (intern (symbol-name (car parse-form)) :keyword)
+	(:openai-parse           '(openai-parse-event event data))
+	(:anthropic-parse        '(anthropic-parse-event event data))
+	(:openai-responses-parse '(openai-responses-parse-event event data))
+	(:gemini-parse           '(gemini-parse-event event data))
+	(otherwise nil)))))
+
 (defmacro defmodel (name &key endpoint
 			   headers
 			   params
 			   format-message
 			   messages-key
 			   format-tool
-			   parse)
+			   parse
+			   parse-event)
   ;; Usage:
   ;;
   ;;   (defmodel name
@@ -148,7 +177,8 @@
   ;;     :messages-key "messages"
   ;;     :format-message form
   ;;     :format-tool form
-  ;;     :parse form)
+  ;;     :parse form
+  ;;     :parse-event form)
   ;;
   ;; NAME             Symbol. The model's name.
   ;; :ENDPOINT        URL the request is posted to.
@@ -168,35 +198,56 @@
   ;;                  expects it.
   ;; :PARSE           A body with RAW bound to the decoded response. Returns a
   ;;                  turn.
-  (let ((var (intern (format nil "*~:@(~a~)-MODEL*" name))))
+  ;; :PARSE-EVENT     Optional pure body with EVENT (SSE event name) and DATA
+  ;;                  (decoded JSON payload) bound. Returns a list of normalized
+  ;;                  stream events. If omitted, inferred for built-in parsers.
+  (let* ((var (intern (format nil "*~:@(~a~)-MODEL*" name)))
+	 (event-form (or parse-event (infer-parse-event-form parse))))
     `(defparameter ,var
-       (make-model
-	:name ,(string-downcase (symbol-name name))
-	:call-fn
-	(let ((params (list ,@(mapcar #'param-row-form params))))
-	  (lambda (msgs tools &rest options)
-	    (declare (ignorable msgs tools options))
-	    (check-options params options)
-	    (multiple-value-bind (wire top-level-fields)
-		(format-messages msgs (lambda (msg)
-					(declare (ignorable msg))
-					,format-message))
-	      (let* ((json (build-request-json
-			    params
-			    options
-			    wire
-			    top-level-fields
-			    (mapcar (lambda (tool)
-				      (declare (ignorable tool))
-				      ,format-tool)
-				    tools)
-			    (or ,messages-key "messages")))
-		     (raw (decode-response
-			   (http-post ,endpoint
-				      (list ,@(mapcar (lambda (h) `(list ,@h)) headers))
-				      json))))
-		(declare (ignorable raw))
-		,parse))))))))
+       (let ((params (list ,@(mapcar #'param-row-form params))))
+	 (flet ((prepare-request (msgs tools options &key force-stream)
+		  (let* ((has-stream-param (find :stream params :key #'param-name))
+			 (eff-options (if (and force-stream has-stream-param)
+					  (list* :stream t (remove-plist-key options :stream))
+					  options)))
+		    (check-options params eff-options)
+		    (multiple-value-bind (wire top-level-fields)
+			(format-messages msgs (lambda (msg)
+						(declare (ignorable msg))
+						,format-message))
+		      (let ((extra-fields (if (and force-stream (not has-stream-param))
+					      (append top-level-fields (j "stream" t))
+					      top-level-fields)))
+			(values ,endpoint
+				(list ,@(mapcar (lambda (h) `(list ,@h)) headers))
+				(build-request-json
+				 params
+				 eff-options
+				 wire
+				 extra-fields
+				 (mapcar (lambda (tool)
+					   (declare (ignorable tool))
+					   ,format-tool)
+					 tools)
+				 (or ,messages-key "messages")))))))
+		(parse-response (raw)
+		  (declare (ignorable raw))
+		  ,parse))
+	   (make-model
+	    :name ,(string-downcase (symbol-name name))
+	    :call-fn
+	    (lambda (msgs tools &rest options)
+	      (declare (ignorable msgs tools options))
+	      (multiple-value-bind (url eval-headers json)
+		  (prepare-request msgs tools options)
+		(parse-response (decode-response (http-post url eval-headers json)))))
+	    :request-fn #'prepare-request
+	    :parse-fn #'parse-response
+	    :event-fn
+	    ,(when event-form
+	       `(lambda (event data)
+		  (declare (ignorable event data))
+		  ,event-form))))))))
 
 
 ;;;; OpenAI Wire Format
@@ -497,7 +548,8 @@
 			:as (j "enable_thinking" (if value t :false))))
   :format-message (openai-format-message msg)
   :format-tool    (tool->openai tool)
-  :parse          (openai-parse raw))
+  :parse          (openai-parse raw)
+  :parse-event    (openai-parse-event event data))
 
 
 (defmodel claude-sonnet-5-5
@@ -514,7 +566,8 @@
 	   (effort     "output_config" :default "medium" :as (j "effort" value)))
   :format-message (anthropic-format-message msg)
   :format-tool    (tool->anthropic tool)
-  :parse          (anthropic-parse raw))
+  :parse          (anthropic-parse raw)
+  :parse-event    (anthropic-parse-event event data))
 
 
 (defmodel gpt-6.2-astra
@@ -528,7 +581,8 @@
 	   (effort     "reasoning" :default "medium" :as (j "effort" value)))
   :format-message (openai-responses-format-message msg)
   :format-tool    (tool->openai-responses tool)
-  :parse          (openai-responses-parse raw))
+  :parse          (openai-responses-parse raw)
+  :parse-event    (openai-responses-parse-event event data))
 
 
 (defmodel gemini-3.8-flash
@@ -541,7 +595,8 @@
 	   (stream :default nil :as (if value t :false)))
   :format-message (gemini-format-message msg)
   :format-tool    (tool->gemini tool)
-  :parse          (gemini-parse raw))
+  :parse          (gemini-parse raw)
+  :parse-event    (gemini-parse-event event data))
 
 
 (defmodel openrouter
@@ -560,4 +615,5 @@
 	   (stream      :default nil :as (if value t :false)))
   :format-message (openai-format-message msg)
   :format-tool    (tool->openai tool)
-  :parse          (openai-parse raw))
+  :parse          (openai-parse raw)
+  :parse-event    (openai-parse-event event data))

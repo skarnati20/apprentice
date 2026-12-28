@@ -8,13 +8,32 @@
 
 (defstruct output-state
   (lines nil)
-  (scroll-offset 0))
+  (scroll-offset 0)
+  (last-stream-render 0))
 
 (defparameter *thinking-line*
   '(:thinking (("[Thinking...]" (:bold) :cyan))))
 
+(defparameter *stream-render-interval-ms* 40
+  "Minimum interval in milliseconds between throttled markdown renders while streaming tokens.")
+
 (defun thinking-line-p (line)
   (and (consp line) (eq (car line) :thinking)))
+
+(defun streaming-line-p (line)
+  (and (consp line) (eq (car line) :streaming)))
+
+(defun active-reply-line-p (line)
+  (or (thinking-line-p line) (streaming-line-p line)))
+
+(defun make-streaming-line (&optional (text "") (spans nil))
+  (list :streaming text spans))
+
+(defun streaming-line-text (line)
+  (or (second line) ""))
+
+(defun streaming-line-spans (line)
+  (third line))
 
 (defun queued-line-p (line)
   (and (consp line) (eq (car line) :queued)))
@@ -33,30 +52,32 @@
   (list :tool-call name args result))
 
 (defun commit-reply-to-lines (lines new-reply-lines)
-  "Replaces the [Thinking...] line with NEW-REPLY-LINES.
+  "Replaces the active [Thinking...] or :streaming line with NEW-REPLY-LINES.
    If there are queued lines following it, promotes the first queued line to normal text
    and places [Thinking...] after it."
   (let ((result nil)
-        (thinking-seen nil)
+        (active-seen nil)
         (promoted nil))
     (dolist (line lines)
       (cond
-        ((thinking-line-p line)
-         (setf thinking-seen t)
+        ((and (not active-seen) (active-reply-line-p line))
+         (setf active-seen t)
          (setf result (append result new-reply-lines)))
-        ((and thinking-seen (not promoted) (queued-line-p line))
+        ((and active-seen (not promoted) (queued-line-p line))
          (setf promoted t)
          (setf result (append result (list (un-queue-line line)
                                            (copy-tree *thinking-line*)))))
         (t
          (setf result (append result (list line))))))
-    (unless thinking-seen
+    (unless active-seen
       (setf result (append result new-reply-lines)))
     result))
 
+(declaim (ftype function parse-markdown-to-spans))
+
 (defun expand-tool-calls (items)
-  "Given ITEMS (lines), finds all :tool-call items. The last two get up to 20 output lines exposed.
-   Older ones remain just a single collapsed header line."
+  "Given ITEMS (lines), expands the last two :tool-call items (up to 20 output lines)
+   and expands any live :streaming buffer into its markdown-rendered display lines."
   (let ((tool-indices nil))
     (loop for item in items
           for idx from 0 do
@@ -70,25 +91,34 @@
            (out nil))
       (loop for item in items
             for idx from 0 do
-              (if (and (consp item) (eq (car item) :tool-call))
-                  (destructuring-bind (tag name args result) item
-                    (declare (ignore tag))
-                    ;; Always emit header line
-                    (push (list :tool-call-header name args) out)
-                    ;; If this call is one of the last two, expose up to 20 lines of output
-                    (when (member idx expanded-indices)
-                      (when (and result (stringp result))
-                        (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) result)))
-                          (when (and (plusp (length trimmed)) (string/= trimmed "(no output)"))
-                            (let* ((all-lines (uiop:split-string trimmed :separator '(#\Newline)))
-                                   (count (length all-lines))
-                                   (shown (min 20 count)))
-                              (loop for l in (subseq all-lines 0 shown) do
-                                (push (list :tool-call-output l) out))
-                              (when (> count 20)
-                                (push (list :tool-call-output (format nil "... (+~d lines)" (- count 20)))
-                                      out))))))))
-                  (push item out)))
+              (cond
+                ((and (consp item) (eq (car item) :tool-call))
+                 (destructuring-bind (tag name args result) item
+                   (declare (ignore tag))
+                   ;; Always emit header line
+                   (push (list :tool-call-header name args) out)
+                   ;; If this call is one of the last two, expose up to 20 lines of output
+                   (when (member idx expanded-indices)
+                     (when (and result (stringp result))
+                       (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) result)))
+                         (when (and (plusp (length trimmed)) (string/= trimmed "(no output)"))
+                           (let* ((all-lines (uiop:split-string trimmed :separator '(#\Newline)))
+                                  (count (length all-lines))
+                                  (shown (min 20 count)))
+                             (loop for l in (subseq all-lines 0 shown) do
+                               (push (list :tool-call-output l) out))
+                             (when (> count 20)
+                               (push (list :tool-call-output (format nil "... (+~d lines)" (- count 20)))
+                                     out)))))))))
+                ((streaming-line-p item)
+                 (let* ((text (streaming-line-text item))
+                        (spans (or (streaming-line-spans item)
+                                   (when (plusp (length text))
+                                     (parse-markdown-to-spans text)))))
+                   (dolist (span-line spans)
+                     (push span-line out))))
+                (t
+                 (push item out))))
       (nreverse out))))
 
 (defun parse-markdown-to-spans (text)
@@ -310,18 +340,18 @@
         (crt:refresh win)))))
 
 (defun add-modal-prompt (prompt modals)
-  "Adds PROMPT to the output modal. If already thinking, adds as queued line.
-   If not thinking, adds as normal prompt and adds [Thinking...]."
+  "Adds PROMPT to the output modal. If already thinking/streaming, adds as queued line.
+   Otherwise adds as normal prompt and adds [Thinking...]."
   (let ((out-modal (find-modal :output modals)))
     (when out-modal
       (let* ((state (modal-data out-modal)))
         (when state
           (bt:with-lock-held (*output-lock*)
-            (let* ((already-thinking (some #'thinking-line-p (output-state-lines state)))
-                   (new-line (if already-thinking
+            (let* ((busy (some #'active-reply-line-p (output-state-lines state)))
+                   (new-line (if busy
                                  (make-queued-line prompt)
                                  (list (list (format nil "> ~a" prompt) nil nil)))))
-              (if already-thinking
+              (if busy
                   (setf (output-state-lines state)
                         (append (output-state-lines state) (list new-line)))
                   (setf (output-state-lines state)
@@ -332,8 +362,66 @@
           (when win
             (render-output-window win state active-p)))))))
 
+(defun append-modal-stream-token (chunk modals)
+  "Appends streamed CHUNK to the active :streaming line (replacing [Thinking...] on first token),
+   rendering markdown incrementally using the same parser as final replies."
+  (when (and chunk (stringp chunk) (plusp (length chunk)))
+    (let ((out-modal (find-modal :output modals)))
+      (when out-modal
+        (let ((state (modal-data out-modal))
+              (text-to-parse nil)
+              (should-render nil))
+          (when state
+            (bt:with-lock-held (*output-lock*)
+              (let ((updated nil)
+                    (first-token nil)
+                    (new-lines nil))
+                (dolist (line (output-state-lines state))
+                  (cond
+                    ((and (not updated) (streaming-line-p line))
+                     (setf updated t)
+                     (let ((combined (concatenate 'string (streaming-line-text line) chunk)))
+                       (setf text-to-parse combined)
+                       (push (make-streaming-line combined (streaming-line-spans line))
+                             new-lines)))
+                    ((and (not updated) (thinking-line-p line))
+                     (setf updated t
+                           first-token t
+                           text-to-parse chunk)
+                     (push (make-streaming-line chunk nil) new-lines))
+                    (t
+                     (push line new-lines))))
+                (unless updated
+                  (setf first-token t
+                        text-to-parse chunk)
+                  (push (make-streaming-line chunk nil) new-lines))
+                (setf (output-state-lines state) (nreverse new-lines))
+                (let* ((now (get-internal-real-time))
+                       (elapsed-ms (* 1000.0
+                                      (/ (- now (output-state-last-stream-render state))
+                                         internal-time-units-per-second))))
+                  (when (or first-token
+                            (find #\Newline chunk)
+                            (>= elapsed-ms *stream-render-interval-ms*))
+                    (setf (output-state-last-stream-render state) now
+                          should-render t)))))
+            ;; Parse markdown outside *output-lock* so UI input/resizing stays responsive
+            (when (and should-render text-to-parse)
+              (let ((parsed (parse-markdown-to-spans text-to-parse)))
+                (bt:with-lock-held (*output-lock*)
+                  (let ((patched nil))
+                    (dolist (line (output-state-lines state))
+                      (when (and (not patched) (streaming-line-p line))
+                        (setf patched t
+                              (third line) parsed)))))
+                (let ((win (modal-window out-modal))
+                      (active-p (eq out-modal (current-modal modals))))
+                  (when win
+                    (render-output-window win state active-p)))))))))))
+
 (defun add-modal-tool-call (name args result modals)
-  "Inserts a (:tool-call name args result) line before [Thinking...] in the output modal."
+  "Inserts a (:tool-call name args result) line before [Thinking...] in the output modal.
+   If prose was streamed before the tool call, finalizes it into markdown spans first."
   (let ((out-modal (find-modal :output modals)))
     (when out-modal
       (let* ((state (modal-data out-modal))
@@ -348,6 +436,15 @@
                  (setf inserted t)
                  (push tool-line new-lines)
                  (push line new-lines))
+                ((and (streaming-line-p line) (not inserted))
+                 (setf inserted t)
+                 (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                          (streaming-line-text line))))
+                   (when (plusp (length text))
+                     (dolist (ml (parse-markdown-to-spans text))
+                       (push ml new-lines))))
+                 (push tool-line new-lines)
+                 (push (copy-tree *thinking-line*) new-lines))
                 (t
                  (push line new-lines))))
             (unless inserted
@@ -360,11 +457,14 @@
             (render-output-window win state active-p)))))))
 
 (defun commit-modal-reply (reply modals)
-  "Replaces [Thinking...] with the formatted reply, promoting the next queued line if any."
+  "Finalizes the active [Thinking...] or :streaming line into permanent markdown spans
+   and promotes the next queued prompt if any."
   (let ((out-modal (find-modal :output modals)))
     (when out-modal
       (let* ((state (modal-data out-modal))
-             (reply-lines (parse-markdown-to-spans (string reply))))
+             (reply-str (if reply (string reply) ""))
+             (reply-lines (when (plusp (length reply-str))
+                            (parse-markdown-to-spans reply-str))))
         (when state
           (bt:with-lock-held (*output-lock*)
             (setf (output-state-lines state)

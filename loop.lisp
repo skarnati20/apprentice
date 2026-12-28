@@ -84,7 +84,7 @@
 
 (defparameter *loop-keys*
   '(:model :system-prompt :system :tools :max-turns :history
-    :max-parallel-calls :escalate-after :on-tool-call)
+    :max-parallel-calls :escalate-after :on-tool-call :on-token)
   "Keys the loops consume themselves. CHECK-OPTIONS rejects any option
    the model does not declare, so these must not reach it.")
 
@@ -100,15 +100,37 @@
       (list (make-turn :role :system :text system)
 	    (make-turn :role :user   :text prompt))))
 
+(defun call-model-for-loop (model msgs tools on-token options)
+  "Invoke MODEL on MSGS and TOOLS for one loop turn.
+   When ON-TOKEN is provided (unless :STREAM NIL is explicitly set) and MODEL
+   supports streaming (MODEL-EVENT-FN), pulls normalized events via
+   WITH-MODEL-STREAM and forwards :TEXT deltas to ON-TOKEN; otherwise calls
+   synchronous RUN-MODEL."
+  (let ((stream-disabled (and (member :stream options)
+			      (null (getf options :stream)))))
+    (if (and on-token (not stream-disabled) (model-event-fn model))
+	(with-model-stream (ms model msgs tools options)
+	  (loop for ev = (read-model-event ms)
+		while ev
+		do (when (eq (first ev) :text)
+		     (funcall on-token (second ev))))
+	  (model-stream-turn ms))
+	(let ((turn (apply #'run-model model msgs tools options)))
+	  (when (and on-token (turn-text turn) (plusp (length (turn-text turn))))
+	    (funcall on-token (turn-text turn)))
+	  turn))))
+
 (defun force-final-answer (model msgs max-turns &rest options)
   "One last call with the tools taken away, so the model has to answer in
    prose rather than reach for another one. Returns the (CONTENT MSGS)
    pair a loop returns."
-  (let* ((nudge (make-turn
+  (let* ((on-token (getf options :on-token))
+	 (clean-opts (remove-plist-key options :on-token))
+	 (nudge (make-turn
 		 :role :user
 		 :text (format nil "You have used all ~a of your turns and cannot call any more tools. Answer now with what you already have: report what you found or changed so far." max-turns)))
 	 (msgs  (append msgs (list nudge)))
-	 (turn  (apply #'run-model model msgs nil options)))
+	 (turn  (call-model-for-loop model msgs nil on-token clean-opts)))
     (list (or (turn-text turn)
 	      (format nil "[stopped: hit max-turns (~a)]" max-turns))
 	  (append msgs (list turn)))))
@@ -124,11 +146,12 @@
 			(max-turns 50)
 			(history nil)
 			(on-tool-call nil)
+			(on-token nil)
 		      &allow-other-keys)
   (let ((opts (model-options options))
 	(msgs (seed-messages system-prompt prompt history)))
     (loop repeat max-turns do
-      (let ((turn (apply #'run-model model msgs tools opts)))
+      (let ((turn (call-model-for-loop model msgs tools on-token opts)))
 	(when (eq (turn-stop turn) :error)
 	  (return (list (turn-text turn) msgs)))
 	(setf msgs (append msgs (list turn)))
@@ -138,7 +161,7 @@
 					   :results (run-calls (turn-calls turn) tools on-tool-call)))))
 	    (return (list (turn-text turn) msgs))))
 	  finally (return (apply #'force-final-answer
-				 model msgs max-turns opts)))))
+				 model msgs max-turns :on-token on-token opts)))))
 
 
 ;;;; Little Coder Agent Loop
@@ -154,11 +177,12 @@
 			    (max-turns 20)
 			    (history nil)
 			    (on-tool-call nil)
+			    (on-token nil)
 			  &allow-other-keys)
   (let ((opts (model-options options :thinking))
 	(msgs (seed-messages system prompt history)))
     (loop repeat max-turns do
-      (let ((turn (apply #'run-model model msgs tools :thinking t opts)))
+      (let ((turn (call-model-for-loop model msgs tools on-token (list* :thinking t opts))))
 	(when (eq (turn-stop turn) :error)
 	  (return (list (turn-text turn) msgs)))
 	(setf msgs (append msgs (list turn)))
@@ -167,7 +191,7 @@
 	  ;; context: the model keeps its work but must now commit.
 	  ((eq (turn-stop turn) :overflow)
 	   (format t "~&⋯ deliberation overflowed, retrying with thinking disabled~%")
-	   (let ((retry (apply #'run-model model msgs tools :thinking nil opts)))
+	   (let ((retry (call-model-for-loop model msgs tools on-token (list* :thinking nil opts))))
 	     (when (eq (turn-stop retry) :error)
 	       (return (list (turn-text retry) msgs)))
 	     (setf msgs (append msgs (list retry)))
@@ -182,7 +206,7 @@
 					  :results (run-calls (turn-calls turn) tools on-tool-call))))))
 	  (t (return (list (turn-text turn) msgs)))))
 	  finally (return (apply #'force-final-answer
-				 model msgs max-turns :thinking nil opts)))))
+				 model msgs max-turns :thinking nil :on-token on-token opts)))))
 
 
 ;;;; Apprentice Agent Loop
@@ -203,6 +227,7 @@
 			  (max-parallel-calls 3)
 			  (escalate-after *escalate-after*)
 			  (on-tool-call nil)
+			  (on-token nil)
 			&allow-other-keys)
   "The standard loop with one addition: once ESCALATE-AFTER subagent
    tasks have run, the primary is handed the standard tool kit."
@@ -218,7 +243,7 @@
 	  (setf escalated t)
 	  (format t "~&⇧ ~a subagent tasks run: the standard tool kit is now available~%"
 		  *subagent-calls*))
-	(let ((turn (apply #'run-model model msgs kit opts)))
+	(let ((turn (call-model-for-loop model msgs kit on-token opts)))
 	  (when (eq (turn-stop turn) :error)
 	    (return (list (turn-text turn) msgs)))
 	  (setf msgs (append msgs (list turn)))
@@ -228,4 +253,4 @@
 					     :results (run-calls (turn-calls turn) kit on-tool-call)))))
 	      (return (list (turn-text turn) msgs)))))
 	  finally (return (apply #'force-final-answer
-				 model msgs max-turns opts)))))
+				 model msgs max-turns :on-token on-token opts)))))

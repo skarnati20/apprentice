@@ -18,6 +18,7 @@
 	       (:file "tool")
 	       (:file "subagent")
 	       (:file "model")
+	       (:file "model-stream")
 	       (:file "loop")
 	       (:file "conversations")
 	       (:file "apprentice")

@@ -19,6 +19,7 @@
   (bt:with-lock-held (*tui-chat-lock*)
     (setf *message-queue* nil)
     (setf *chat-processing* nil))
+  (close-active-stream)
   (when (and *chat-thread* (bt:thread-alive-p *chat-thread*))
     (ignore-errors (bt:destroy-thread *chat-thread*)))
   (setf *chat-thread* nil)
@@ -27,20 +28,20 @@
       (when out-modal
         (let ((state (modal-data out-modal)))
           (when state
-            (setf (output-state-lines state)
-                  (remove-if #'thinking-line-p (output-state-lines state)))
+            (bt:with-lock-held (*output-lock*)
+              (setf (output-state-lines state)
+                    (remove-if #'active-reply-line-p (output-state-lines state))))
             (let ((win (modal-window out-modal)))
               (when win
                 (render-output-window win state (eq out-modal (current-modal modals)))))))))))
 
 (defun on-completion (reply &optional (modals *current-modals*))
-  (when (and reply (not (string= reply "")))
-    (cond
-      ((listp modals)
-       (commit-modal-reply reply modals))
-      ((and (modal-p modals) (eq (modal-id modals) :output))
-       (commit-modal-reply reply (list modals)))
-      (t nil))))
+  (cond
+    ((listp modals)
+     (commit-modal-reply reply modals))
+    ((and (modal-p modals) (eq (modal-id modals) :output))
+     (commit-modal-reply reply (list modals)))
+    (t nil)))
 
 (defun on-chat-completion (reply &optional (modals *current-modals*))
   (on-completion reply modals))
@@ -80,6 +81,8 @@
           (progn
             (add-modal-prompt trimmed modals)
             (enqueue-chat-message trimmed
+                                  :on-token (lambda (chunk)
+                                              (append-modal-stream-token chunk modals))
                                   :on-tool-call (lambda (name args result)
                                                   (add-modal-tool-call name args result modals))
                                   :on-completion (lambda (reply)
