@@ -11,12 +11,19 @@
   call-fn
   request-fn
   parse-fn
-  event-fn)
+  event-fn
+  context-window)
 
 (defstruct tool-call
   id
   name
   args)
+
+(defstruct usage
+  (input-tokens 0)
+  (output-tokens 0)
+  (cached-tokens 0)
+  (reasoning-tokens 0))
 
 (defstruct turn
   role
@@ -25,7 +32,8 @@
   calls
   results
   stop
-  raw)
+  raw
+  usage)
 
 ;; Pure per-event wire decoders defined in model-stream.lisp.
 (declaim (ftype function
@@ -158,6 +166,13 @@
 	(:anthropic-parse        '(anthropic-parse-event event data))
 	(:openai-responses-parse '(openai-responses-parse-event event data))
 	(:gemini-parse           '(gemini-parse-event event data))
+	(otherwise nil))))
+
+  (defun infer-stream-fields-form (parse-form)
+    "If :STREAM-FIELDS is omitted in DEFMODEL, infer provider-specific streaming request fields."
+    (when (and (consp parse-form) (symbolp (car parse-form)))
+      (case (intern (symbol-name (car parse-form)) :keyword)
+	(:openai-parse '(j "stream_options" (j "include_usage" t)))
 	(otherwise nil)))))
 
 (defmacro defmodel (name &key endpoint
@@ -167,7 +182,9 @@
 			   messages-key
 			   format-tool
 			   parse
-			   parse-event)
+			   parse-event
+			   stream-fields
+			   context-window)
   ;; Usage:
   ;;
   ;;   (defmodel name
@@ -178,7 +195,8 @@
   ;;     :format-message form
   ;;     :format-tool form
   ;;     :parse form
-  ;;     :parse-event form)
+  ;;     :parse-event form
+  ;;     :stream-fields form)
   ;;
   ;; NAME             Symbol. The model's name.
   ;; :ENDPOINT        URL the request is posted to.
@@ -201,8 +219,11 @@
   ;; :PARSE-EVENT     Optional pure body with EVENT (SSE event name) and DATA
   ;;                  (decoded JSON payload) bound. Returns a list of normalized
   ;;                  stream events. If omitted, inferred for built-in parsers.
+  ;; :STREAM-FIELDS   Optional extra top-level JSON fields merged when streaming
+  ;;                  (e.g. stream_options.include_usage for OpenAI Chat).
   (let* ((var (intern (format nil "*~:@(~a~)-MODEL*" name)))
-	 (event-form (or parse-event (infer-parse-event-form parse))))
+	 (event-form (or parse-event (infer-parse-event-form parse)))
+	 (extra-stream-form (or stream-fields (infer-stream-fields-form parse))))
     `(defparameter ,var
        (let ((params (list ,@(mapcar #'param-row-form params))))
 	 (flet ((prepare-request (msgs tools options &key force-stream)
@@ -215,9 +236,12 @@
 			(format-messages msgs (lambda (msg)
 						(declare (ignorable msg))
 						,format-message))
-		      (let ((extra-fields (if (and force-stream (not has-stream-param))
-					      (append top-level-fields (j "stream" t))
-					      top-level-fields)))
+		      (let ((extra-fields
+			      (append top-level-fields
+				      (when (and force-stream (not has-stream-param))
+					(j "stream" t))
+				      (when force-stream
+					,extra-stream-form))))
 			(values ,endpoint
 				(list ,@(mapcar (lambda (h) `(list ,@h)) headers))
 				(build-request-json
@@ -243,11 +267,62 @@
 		(parse-response (decode-response (http-post url eval-headers json)))))
 	    :request-fn #'prepare-request
 	    :parse-fn #'parse-response
+	    :context-window ,context-window
 	    :event-fn
 	    ,(when event-form
 	       `(lambda (event data)
 		  (declare (ignorable event data))
 		  ,event-form))))))))
+
+
+;;;; Usage Extractors
+
+
+(defun openai-extract-usage (u)
+  (when (and u (consp u))
+    (let ((in (s u "prompt_tokens"))
+	  (out (s u "completion_tokens"))
+	  (cached (s u "prompt_tokens_details" "cached_tokens"))
+	  (reasoning (s u "completion_tokens_details" "reasoning_tokens")))
+      (when (or in out cached reasoning)
+	(make-usage :input-tokens (or in 0)
+		    :output-tokens (or out 0)
+		    :cached-tokens (or cached 0)
+		    :reasoning-tokens (or reasoning 0))))))
+
+(defun anthropic-extract-usage (u)
+  (when (and u (consp u))
+    (let ((in (s u "input_tokens"))
+	  (out (s u "output_tokens"))
+	  (cached (s u "cache_read_input_tokens")))
+      (when (or in out cached)
+	(make-usage :input-tokens (or in 0)
+		    :output-tokens (or out 0)
+		    :cached-tokens (or cached 0))))))
+
+(defun openai-responses-extract-usage (u)
+  (when (and u (consp u))
+    (let ((in (s u "input_tokens"))
+	  (out (s u "output_tokens"))
+	  (cached (s u "input_tokens_details" "cached_tokens"))
+	  (reasoning (s u "output_tokens_details" "reasoning_tokens")))
+      (when (or in out cached reasoning)
+	(make-usage :input-tokens (or in 0)
+		    :output-tokens (or out 0)
+		    :cached-tokens (or cached 0)
+		    :reasoning-tokens (or reasoning 0))))))
+
+(defun gemini-extract-usage (u)
+  (when (and u (consp u))
+    (let ((in (or (s u "total_input_tokens") (s u "input_tokens")))
+	  (out (or (s u "total_output_tokens") (s u "output_tokens")))
+	  (cached (or (s u "total_cached_tokens") (s u "cached_tokens")))
+	  (reasoning (or (s u "total_thought_tokens") (s u "thought_tokens"))))
+      (when (or in out cached reasoning)
+	(make-usage :input-tokens (or in 0)
+		    :output-tokens (or out 0)
+		    :cached-tokens (or cached 0)
+		    :reasoning-tokens (or reasoning 0))))))
 
 
 ;;;; OpenAI Wire Format
@@ -297,6 +372,7 @@
 	   :role :assistant
 	   :text (s msg "content")
 	   :thinking (s msg "reasoning_content")
+	   :usage (openai-extract-usage (s raw "usage"))
 	   :calls
 	   (mapcar (lambda (c)
 		     (make-tool-call :id   (s c "id")
@@ -359,6 +435,7 @@
 	  (make-turn
 	   :role :assistant
 	   :text (when texts (format nil "~{~a~}" texts))
+	   :usage (anthropic-extract-usage (s raw "usage"))
 	   :calls
 	   (mapcar (lambda (b)
 		     (make-tool-call :id   (s b "id")
@@ -426,6 +503,7 @@
 	  (make-turn
 	   :role :assistant
 	   :text (when texts (format nil "~{~a~}" texts))
+	   :usage (openai-responses-extract-usage (s raw "usage"))
 	   :calls
 	   (mapcar (lambda (i)
 		     (make-tool-call
@@ -517,6 +595,7 @@
 	   :role :assistant
 	   :raw steps
 	   :text (when texts (format nil "~{~a~}" texts))
+	   :usage (gemini-extract-usage (s raw "usage"))
 	   :calls (mapcar (lambda (st)
 			    (make-tool-call :id   (s st "id")
 					    :name (s st "name")
@@ -548,6 +627,7 @@
 			:as (j "enable_thinking" (if value t :false))))
   :format-message (openai-format-message msg)
   :format-tool    (tool->openai tool)
+  :context-window 32768
   :parse          (openai-parse raw)
   :parse-event    (openai-parse-event event data))
 
@@ -566,6 +646,7 @@
 	   (effort     "output_config" :default "medium" :as (j "effort" value)))
   :format-message (anthropic-format-message msg)
   :format-tool    (tool->anthropic tool)
+  :context-window 200000
   :parse          (anthropic-parse raw)
   :parse-event    (anthropic-parse-event event data))
 
@@ -581,6 +662,7 @@
 	   (effort     "reasoning" :default "medium" :as (j "effort" value)))
   :format-message (openai-responses-format-message msg)
   :format-tool    (tool->openai-responses tool)
+  :context-window 400000
   :parse          (openai-responses-parse raw)
   :parse-event    (openai-responses-parse-event event data))
 
@@ -595,6 +677,7 @@
 	   (stream :default nil :as (if value t :false)))
   :format-message (gemini-format-message msg)
   :format-tool    (tool->gemini tool)
+  :context-window 1000000
   :parse          (gemini-parse raw)
   :parse-event    (gemini-parse-event event data))
 
@@ -615,5 +698,6 @@
 	   (stream      :default nil :as (if value t :false)))
   :format-message (openai-format-message msg)
   :format-tool    (tool->openai tool)
+  :context-window 200000
   :parse          (openai-parse raw)
   :parse-event    (openai-parse-event event data))

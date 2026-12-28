@@ -10,7 +10,7 @@
 (defvar *message-queue* nil)
 
 
-(defun tui-chat (prompt &key on-token on-tool-call on-completion)
+(defun tui-chat (prompt &key on-token on-tool-call on-turn on-completion)
   (declare (ignore on-completion))
   (let ((loop-fn (resolve-loop *loop*))
         (convo (ensure-conversation)))
@@ -27,6 +27,7 @@
                      :history (conversation-chat-history convo)
                      :on-tool-call on-tool-call
                      :on-token on-token
+                     :on-turn on-turn
                      (unwrap-options *options*))
             (setf (conversation-chat-history convo) msgs)
             (setf *chat-history* msgs)
@@ -34,7 +35,7 @@
         (error "Unknown loop: ~a" *loop*))))
 
 
-(defun start-worker-thread (&key on-token on-tool-call on-completion)
+(defun start-worker-thread (&key on-token on-tool-call on-turn on-completion)
   (unless (and *chat-thread* (bt:thread-alive-p *chat-thread*))
     (setf *chat-thread*
           (bt:make-thread
@@ -56,6 +57,7 @@
                                      (tui-chat next-prompt
                                                :on-token on-token
                                                :on-tool-call on-tool-call
+                                               :on-turn on-turn
                                                :on-completion on-completion))
                                  (error (c)
                                    (format nil "Error: ~a" c))))
@@ -69,9 +71,10 @@
            :name "tui-chat-worker"))))
 
 
-(defun enqueue-chat-message (prompt &key on-token on-tool-call on-completion)
+(defun enqueue-chat-message (prompt &key on-token on-tool-call on-turn on-completion)
   (bt:with-lock-held (*tui-chat-lock*)
     (setf *message-queue* (append *message-queue* (list prompt))))
   (start-worker-thread :on-token on-token
                        :on-tool-call on-tool-call
+                       :on-turn on-turn
                        :on-completion on-completion))

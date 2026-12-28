@@ -20,6 +20,7 @@
     (setf *message-queue* nil)
     (setf *chat-processing* nil))
   (close-active-stream)
+  (clear-live-token-history)
   (when (and *chat-thread* (bt:thread-alive-p *chat-thread*))
     (ignore-errors (bt:destroy-thread *chat-thread*)))
   (setf *chat-thread* nil)
@@ -33,12 +34,15 @@
                     (remove-if #'active-reply-line-p (output-state-lines state))))
             (let ((win (modal-window out-modal)))
               (when win
-                (render-output-window win state (eq out-modal (current-modal modals)))))))))))
+                (render-output-window win state (eq out-modal (current-modal modals)))))))))
+    (refresh-status-modal modals)))
 
 (defun on-completion (reply &optional (modals *current-modals*))
+  (clear-live-token-history)
   (cond
     ((listp modals)
-     (commit-modal-reply reply modals))
+     (commit-modal-reply reply modals)
+     (refresh-status-modal modals))
     ((and (modal-p modals) (eq (modal-id modals) :output))
      (commit-modal-reply reply (list modals)))
     (t nil)))
@@ -58,6 +62,7 @@
          (is-clear (and cmd-name (string-equal (string-left-trim "/" cmd-name) "clear"))))
     (when is-clear
       (clear)
+      (clear-live-token-history)
       (clear-output-modal modals))
     (let* ((result nil)
            (output (with-output-to-string (*standard-output*)
@@ -76,7 +81,8 @@
           (let ((res (eval-slash-function trimmed modals)))
             (add-modal-output (format nil "> ~a" trimmed) modals :markdown nil)
             (when (and res (not (string= res "")))
-              (add-modal-output (format nil "~a" res) modals)))
+              (add-modal-output (format nil "~a" res) modals))
+            (refresh-status-modal modals))
           ;; Normal chat input: add prompt (and thinking/queued line) directly to data, then enqueue
           (progn
             (add-modal-prompt trimmed modals)
@@ -85,6 +91,10 @@
                                               (append-modal-stream-token chunk modals))
                                   :on-tool-call (lambda (name args result)
                                                   (add-modal-tool-call name args result modals))
+                                  :on-turn (lambda (turn msgs)
+                                             (declare (ignore turn))
+                                             (set-live-token-history msgs)
+                                             (refresh-status-modal modals))
                                   :on-completion (lambda (reply)
                                                    (on-completion reply modals))))))))
 

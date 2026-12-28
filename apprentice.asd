@@ -25,5 +25,5 @@
 	       (:file "tui-chat")
 	       (:file "tui")
 	       (:file "tui-output")
-	       (:file "tui-input")
-	       (:file "tui-status")))
+	       (:file "tui-status")
+	       (:file "tui-input")))

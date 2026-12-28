@@ -28,6 +28,7 @@
   (thinking-buf (make-string-output-stream))
   (tool-map (make-hash-table :test #'eql))
   (thought-sigs (make-hash-table :test #'eql))
+  (usage nil)
   (raw-turn nil)
   (error-turn nil)
   (stop-hint nil)
@@ -263,6 +264,17 @@
 		  :init-args nil
 		  :signature nil))))
 
+(defun merge-stream-usage (ms &key input output cached reasoning)
+  "Merge non-NIL token counts into MS's USAGE struct (supports split usage events like Anthropic)."
+  (when (or input output cached reasoning)
+    (let ((u (or (model-stream-usage ms)
+		 (setf (model-stream-usage ms) (make-usage)))))
+      (when (numberp input)     (setf (usage-input-tokens u) input))
+      (when (numberp output)    (setf (usage-output-tokens u) output))
+      (when (numberp cached)    (setf (usage-cached-tokens u) cached))
+      (when (numberp reasoning) (setf (usage-reasoning-tokens u) reasoning))
+      u)))
+
 (defun record-stream-event (ms ev)
   "Fold one normalized stream event EV into MS's accumulator.
    Returns EV if it should be yielded to the caller, or NIL for internal bookkeeping events."
@@ -281,6 +293,12 @@
        (when (and (stringp th) (plusp (length th)))
 	 (setf (model-stream-saw-event ms) t)
 	 (write-string th (model-stream-thinking-buf ms))
+	 ev)))
+    (:usage
+     (destructuring-bind (&key input output cached reasoning) (rest ev)
+       (when (merge-stream-usage ms :input input :output output
+				    :cached cached :reasoning reasoning)
+	 (setf (model-stream-saw-event ms) t)
 	 ev)))
     (:tool-call
      (destructuring-bind (&key (index 0) id name name-delta args-delta args-json args signature)
@@ -313,8 +331,16 @@
 	   (model-stream-stop-hint ms) (second ev))
      ev)
     (:raw-turn
-     (setf (model-stream-saw-event ms) t
-	   (model-stream-raw-turn ms) (second ev))
+     (let ((rt (second ev)))
+       (setf (model-stream-saw-event ms) t
+	     (model-stream-raw-turn ms) rt)
+       (when (and rt (turn-usage rt))
+	 (let ((u (turn-usage rt)))
+	   (merge-stream-usage ms
+			       :input (usage-input-tokens u)
+			       :output (usage-output-tokens u)
+			       :cached (usage-cached-tokens u)
+			       :reasoning (usage-reasoning-tokens u)))))
      nil)
     (:error
      (setf (model-stream-error-turn ms)
@@ -326,7 +352,7 @@
 
 (defun read-model-event (ms)
   "Pull the next normalized stream event from MS, or NIL at end-of-stream.
-   Normalized events are lists starting with :TEXT, :THINKING, :TOOL-CALL, :STOP, or :ERROR."
+   Normalized events are lists starting with :TEXT, :THINKING, :USAGE, :TOOL-CALL, :STOP, or :ERROR."
   (loop
     (when (model-stream-pending-events ms)
       (return (pop (model-stream-pending-events ms))))
@@ -391,7 +417,10 @@
        (funcall (model-parse-fn (model-stream-model ms))
 		(decode-response raw-text))))
     ((model-stream-raw-turn ms)
-     (model-stream-raw-turn ms))
+     (let ((rt (model-stream-raw-turn ms)))
+       (when (and (null (turn-usage rt)) (model-stream-usage ms))
+	 (setf (turn-usage rt) (model-stream-usage ms)))
+       rt))
     (t
      (let* ((text (get-output-stream-string (model-stream-text-buf ms)))
 	    (thinking (get-output-stream-string (model-stream-thinking-buf ms)))
@@ -420,6 +449,7 @@
 	:raw (build-stream-raw-steps ms text calls-with-sigs)
 	:text (when (plusp (length text)) text)
 	:thinking (when (plusp (length thinking)) thinking)
+	:usage (model-stream-usage ms)
 	:calls calls
 	:stop (cond
 		((and (not (model-stream-saw-event ms)) (null calls) (zerop (length text)))
@@ -438,6 +468,10 @@
 ;;;; Zero callbacks, zero mutable buffers, zero transport details.
 
 
+(defun usage-event-from-fields (&key input output cached reasoning)
+  (when (or input output cached reasoning)
+    (list :usage :input input :output output :cached cached :reasoning reasoning)))
+
 (defun openai-parse-event (event data)
   (declare (ignore event))
   (let ((err (s data "error")))
@@ -445,7 +479,15 @@
       (return-from openai-parse-event
 	(list (list :error (error-message err))))))
   (let ((choice (first (s data "choices")))
+	(u (s data "usage"))
 	(events nil))
+    (when u
+      (let ((uev (usage-event-from-fields
+		  :input (s u "prompt_tokens")
+		  :output (s u "completion_tokens")
+		  :cached (s u "prompt_tokens_details" "cached_tokens")
+		  :reasoning (s u "completion_tokens_details" "reasoning_tokens"))))
+	(when uev (push uev events))))
     (when choice
       (push '(:seen) events)
       (let* ((fr (s choice "finish_reason"))
@@ -476,6 +518,14 @@
     (cond
       ((equal etype "error")
        (push (list :error (error-message (or (s data "error") data))) events))
+      ((equal etype "message_start")
+       (let ((u (s data "message" "usage")))
+	 (when u
+	   (let ((uev (usage-event-from-fields
+		       :input (s u "input_tokens")
+		       :output (s u "output_tokens")
+		       :cached (s u "cache_read_input_tokens"))))
+	     (when uev (push uev events))))))
       ((equal etype "content_block_start")
        (let* ((idx (or (s data "index") 0))
 	      (block (s data "content_block"))
@@ -514,7 +564,14 @@
 	      (when (and (stringp pj) (plusp (length pj)))
 		(push (list :tool-call :index idx :args-delta pj) events)))))))
       ((equal etype "message_delta")
-       (let ((sr (s data "delta" "stop_reason")))
+       (let ((u (s data "usage"))
+	     (sr (s data "delta" "stop_reason")))
+	 (when u
+	   (let ((uev (usage-event-from-fields
+		       :input (s u "input_tokens")
+		       :output (s u "output_tokens")
+		       :cached (s u "cache_read_input_tokens"))))
+	     (when uev (push uev events))))
 	 (cond
 	   ((equal sr "max_tokens") (push '(:stop :overflow) events))
 	   ((equal sr "refusal")    (push '(:stop :refusal) events))))))
@@ -567,6 +624,14 @@
 	   (equal etype "response.incomplete"))
        (let ((resp (s data "response")))
 	 (when resp
+	   (let ((u (s resp "usage")))
+	     (when u
+	       (let ((uev (usage-event-from-fields
+			   :input (s u "input_tokens")
+			   :output (s u "output_tokens")
+			   :cached (s u "input_tokens_details" "cached_tokens")
+			   :reasoning (s u "output_tokens_details" "reasoning_tokens"))))
+		 (when uev (push uev events)))))
 	   (push (list :raw-turn (openai-responses-parse resp)) events)))))
     (nreverse events)))
 
@@ -587,11 +652,20 @@
       ((or (equal etype "interaction.completed")
 	   (equal etype "interaction.complete"))
        (let ((inter (s data "interaction")))
-	 (cond
-	   ((and inter (s inter "steps"))
-	    (push (list :raw-turn (gemini-parse inter)) events))
-	   ((and inter (equal (s inter "status") "incomplete"))
-	    (push '(:stop :overflow) events)))))
+	 (when inter
+	   (let ((u (s inter "usage")))
+	     (when u
+	       (let ((uev (usage-event-from-fields
+			   :input (or (s u "total_input_tokens") (s u "input_tokens"))
+			   :output (or (s u "total_output_tokens") (s u "output_tokens"))
+			   :cached (or (s u "total_cached_tokens") (s u "cached_tokens"))
+			   :reasoning (or (s u "total_thought_tokens") (s u "thought_tokens")))))
+		 (when uev (push uev events)))))
+	   (cond
+	     ((s inter "steps")
+	      (push (list :raw-turn (gemini-parse inter)) events))
+	     ((equal (s inter "status") "incomplete")
+	      (push '(:stop :overflow) events))))))
       ((or (equal etype "step.start")
 	   (equal etype "content.start"))
        (let* ((idx (or (s data "index") 0))

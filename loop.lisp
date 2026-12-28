@@ -84,7 +84,7 @@
 
 (defparameter *loop-keys*
   '(:model :system-prompt :system :tools :max-turns :history
-    :max-parallel-calls :escalate-after :on-tool-call :on-token)
+    :max-parallel-calls :escalate-after :on-tool-call :on-token :on-turn)
   "Keys the loops consume themselves. CHECK-OPTIONS rejects any option
    the model does not declare, so these must not reach it.")
 
@@ -125,15 +125,19 @@
    prose rather than reach for another one. Returns the (CONTENT MSGS)
    pair a loop returns."
   (let* ((on-token (getf options :on-token))
-	 (clean-opts (remove-plist-key options :on-token))
+	 (on-turn (getf options :on-turn))
+	 (clean-opts (remove-plist-key (remove-plist-key options :on-token) :on-turn))
 	 (nudge (make-turn
 		 :role :user
 		 :text (format nil "You have used all ~a of your turns and cannot call any more tools. Answer now with what you already have: report what you found or changed so far." max-turns)))
 	 (msgs  (append msgs (list nudge)))
-	 (turn  (call-model-for-loop model msgs nil on-token clean-opts)))
+	 (turn  (call-model-for-loop model msgs nil on-token clean-opts))
+	 (final-msgs (append msgs (list turn))))
+    (when on-turn
+      (ignore-errors (funcall on-turn turn final-msgs)))
     (list (or (turn-text turn)
 	      (format nil "[stopped: hit max-turns (~a)]" max-turns))
-	  (append msgs (list turn)))))
+	  final-msgs)))
 
 
 ;;;; Standard Agent Loop
@@ -147,6 +151,7 @@
 			(history nil)
 			(on-tool-call nil)
 			(on-token nil)
+			(on-turn nil)
 		      &allow-other-keys)
   (let ((opts (model-options options))
 	(msgs (seed-messages system-prompt prompt history)))
@@ -155,13 +160,15 @@
 	(when (eq (turn-stop turn) :error)
 	  (return (list (turn-text turn) msgs)))
 	(setf msgs (append msgs (list turn)))
+	(when on-turn
+	  (ignore-errors (funcall on-turn turn msgs)))
 	(if (turn-calls turn)
 	    (setf msgs (append msgs (list (make-turn
 					   :role :tool-results
 					   :results (run-calls (turn-calls turn) tools on-tool-call)))))
 	    (return (list (turn-text turn) msgs))))
 	  finally (return (apply #'force-final-answer
-				 model msgs max-turns :on-token on-token opts)))))
+				 model msgs max-turns :on-token on-token :on-turn on-turn opts)))))
 
 
 ;;;; Little Coder Agent Loop
@@ -178,6 +185,7 @@
 			    (history nil)
 			    (on-tool-call nil)
 			    (on-token nil)
+			    (on-turn nil)
 			  &allow-other-keys)
   (let ((opts (model-options options :thinking))
 	(msgs (seed-messages system prompt history)))
@@ -186,6 +194,8 @@
 	(when (eq (turn-stop turn) :error)
 	  (return (list (turn-text turn) msgs)))
 	(setf msgs (append msgs (list turn)))
+	(when on-turn
+	  (ignore-errors (funcall on-turn turn msgs)))
 	(cond
 	  ;; Retry with thinking off, keeping the partial trace in
 	  ;; context: the model keeps its work but must now commit.
@@ -195,6 +205,8 @@
 	     (when (eq (turn-stop retry) :error)
 	       (return (list (turn-text retry) msgs)))
 	     (setf msgs (append msgs (list retry)))
+	     (when on-turn
+	       (ignore-errors (funcall on-turn retry msgs)))
 	     (if (turn-calls retry)
 		 (setf msgs (append msgs (list (make-turn
 						:role :tool-results
@@ -206,7 +218,7 @@
 					  :results (run-calls (turn-calls turn) tools on-tool-call))))))
 	  (t (return (list (turn-text turn) msgs)))))
 	  finally (return (apply #'force-final-answer
-				 model msgs max-turns :thinking nil :on-token on-token opts)))))
+				 model msgs max-turns :thinking nil :on-token on-token :on-turn on-turn opts)))))
 
 
 ;;;; Apprentice Agent Loop
@@ -228,6 +240,7 @@
 			  (escalate-after *escalate-after*)
 			  (on-tool-call nil)
 			  (on-token nil)
+			  (on-turn nil)
 			&allow-other-keys)
   "The standard loop with one addition: once ESCALATE-AFTER subagent
    tasks have run, the primary is handed the standard tool kit."
@@ -247,10 +260,12 @@
 	  (when (eq (turn-stop turn) :error)
 	    (return (list (turn-text turn) msgs)))
 	  (setf msgs (append msgs (list turn)))
+	  (when on-turn
+	    (ignore-errors (funcall on-turn turn msgs)))
 	  (if (turn-calls turn)
 	      (setf msgs (append msgs (list (make-turn
 					     :role :tool-results
 					     :results (run-calls (turn-calls turn) kit on-tool-call)))))
 	      (return (list (turn-text turn) msgs)))))
 	  finally (return (apply #'force-final-answer
-				 model msgs max-turns :on-token on-token opts)))))
+				 model msgs max-turns :on-token on-token :on-turn on-turn opts)))))

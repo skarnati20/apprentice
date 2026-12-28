@@ -122,7 +122,13 @@
    (when (turn-stop turn)
      (j "stop" (string-downcase (symbol-name (turn-stop turn)))))
    (when (turn-raw turn)
-     (j "raw" (turn-raw turn)))))
+     (j "raw" (turn-raw turn)))
+   (when (turn-usage turn)
+     (let ((u (turn-usage turn)))
+       (j "usage" (j "input_tokens" (usage-input-tokens u)
+                     "output_tokens" (usage-output-tokens u)
+                     "cached_tokens" (usage-cached-tokens u)
+                     "reasoning_tokens" (usage-reasoning-tokens u)))))))
 
 (defun json->turn (obj)
   "Reconstructs a TURN struct from a decoded JSON object OBJ."
@@ -141,7 +147,14 @@
          (results (s obj "results"))
          (stop-str (s obj "stop"))
          (stop (when stop-str (intern (string-upcase stop-str) :keyword)))
-         (raw (s obj "raw")))
+         (raw (s obj "raw"))
+         (u-raw (s obj "usage"))
+         (usage (when (and u-raw (consp u-raw))
+                  (make-usage
+                   :input-tokens (or (s u-raw "input_tokens") 0)
+                   :output-tokens (or (s u-raw "output_tokens") 0)
+                   :cached-tokens (or (s u-raw "cached_tokens") 0)
+                   :reasoning-tokens (or (s u-raw "reasoning_tokens") 0)))))
     (make-turn
      :role role
      :text text
@@ -149,7 +162,8 @@
      :calls calls
      :results results
      :stop stop
-     :raw raw)))
+     :raw raw
+     :usage usage)))
 
 (defun write-chat-history-jsonl (path chat-history)
   "Writes CHAT-HISTORY list of turns to chat-history.jsonl in PATH."
