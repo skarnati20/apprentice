@@ -6,6 +6,8 @@
 ;;;; Output Modal
 
 
+(defvar *output-lock* (bt:make-lock "tui-output-lock"))
+
 (defstruct output-state
   (lines nil)
   (scroll-offset 0))
@@ -25,6 +27,12 @@
 (defun un-queue-line (queued-line)
   "Promotes a (:queued prompt) into a normal active prompt line."
   (list (list (format nil "> ~a" (second queued-line)) nil nil)))
+
+(defun tool-call-line-p (line)
+  (and (consp line) (eq (car line) :tool-call)))
+
+(defun make-tool-call-line (name args result)
+  (list :tool-call name args result))
 
 (defun commit-reply-to-lines (lines new-reply-lines)
   "Replaces the [Thinking...] line with NEW-REPLY-LINES.
@@ -47,6 +55,43 @@
     (unless thinking-seen
       (setf result (append result new-reply-lines)))
     result))
+
+(defun expand-tool-calls (items)
+  "Given ITEMS (lines), finds all :tool-call items. The last two get up to 20 output lines exposed.
+   Older ones remain just a single collapsed header line."
+  (let ((tool-indices nil))
+    (loop for item in items
+          for idx from 0 do
+            (when (and (consp item) (eq (car item) :tool-call))
+              (push idx tool-indices)))
+    (setf tool-indices (nreverse tool-indices))
+    (let* ((num-calls (length tool-indices))
+           (expanded-indices (if (> num-calls 2)
+                                 (subseq tool-indices (- num-calls 2))
+                                 tool-indices))
+           (out nil))
+      (loop for item in items
+            for idx from 0 do
+              (if (and (consp item) (eq (car item) :tool-call))
+                  (destructuring-bind (tag name args result) item
+                    (declare (ignore tag))
+                    ;; Always emit header line
+                    (push (list :tool-call-header name args) out)
+                    ;; If this call is one of the last two, expose up to 20 lines of output
+                    (when (member idx expanded-indices)
+                      (when (and result (stringp result))
+                        (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) result)))
+                          (when (and (plusp (length trimmed)) (string/= trimmed "(no output)"))
+                            (let* ((all-lines (uiop:split-string trimmed :separator '(#\Newline)))
+                                   (count (length all-lines))
+                                   (shown (min 20 count)))
+                              (loop for l in (subseq all-lines 0 shown) do
+                                (push (list :tool-call-output l) out))
+                              (when (> count 20)
+                                (push (list :tool-call-output (format nil "... (+~d lines)" (- count 20)))
+                                      out))))))))
+                  (push item out)))
+      (nreverse out))))
 
 (defun parse-markdown-to-spans (text)
   "Parses markdown TEXT and returns a list of lines, where each line is a list of (text attrs fg) spans."
@@ -176,6 +221,45 @@
      (let* ((prompt (format nil "> ~a" (second line)))
             (truncated (if (> (length prompt) max-w) (subseq prompt 0 max-w) prompt)))
        (crt:add-string win truncated :y y :x start-x :attributes '(:dim) :fgcolor :white)))
+    ((and (consp line) (eq (car line) :tool-call-header))
+     ;; Render a tool call header: "→ name args" on a single strictly-bounded row
+     (destructuring-bind (tag name args) line
+       (declare (ignore tag))
+       (let* ((prefix "→ ")
+              (name-str (format nil "~a " name))
+              (raw-args (let ((*print-pretty* nil))
+                          (if (stringp args) args (format nil "~s" args))))
+              (args-str (one-line raw-args))
+              (x start-x))
+         (crt:add-string win prefix :y y :x x :attributes '(:bold) :fgcolor :cyan)
+         (incf x (length prefix))
+         (when (< x (+ start-x max-w))
+           (let ((avail (- (+ start-x max-w) x)))
+             (crt:add-string win (if (> (length name-str) avail) (subseq name-str 0 avail) name-str)
+                             :y y :x x :attributes '(:bold) :fgcolor :yellow)
+             (incf x (min (length name-str) avail))))
+         (when (< x (+ start-x max-w))
+           (let ((avail (- (+ start-x max-w) x)))
+             (crt:add-string win (if (> (length args-str) avail) (subseq args-str 0 avail) args-str)
+                             :y y :x x :attributes '(:dim) :fgcolor :white))))))
+    ((and (consp line) (eq (car line) :tool-call-output))
+     ;; Render an expanded tool call output line: "  │ line"
+     (destructuring-bind (tag text) line
+       (declare (ignore tag))
+       (let* ((prefix "  │ ")
+              (raw-text (if (stringp text) text (format nil "~a" text)))
+              (clean-text (one-line raw-text))
+              (avail (max 0 (- max-w (length prefix))))
+              (truncated (if (> (length clean-text) avail) (subseq clean-text 0 avail) clean-text)))
+         (crt:add-string win prefix :y y :x start-x :attributes '(:dim) :fgcolor :cyan)
+         (when (plusp (length truncated))
+           (crt:add-string win truncated :y y :x (+ start-x (length prefix))
+                           :attributes '(:dim) :fgcolor :white)))))
+    ((tool-call-line-p line)
+     ;; Fallback for unexpanded tool call: render header
+     (destructuring-bind (tag name args result) line
+       (declare (ignore tag result))
+       (render-styled-line win (list :tool-call-header name args) y start-x max-w)))
     ((stringp line)
      (let ((truncated (if (> (length line) max-w) (subseq line 0 max-w) line)))
        (crt:add-string win truncated :y y :x start-x)))
@@ -196,48 +280,79 @@
 
 (defun render-output-window (win state active-p)
   (when win
-    (crt:clear win)
-    (let* ((h (max 3 (or (crt:height win) 3)))
-           (w (max 3 (or (crt:width win) 3)))
-           (inner-h (max 1 (- h 2)))
-           (inner-w (max 1 (- w 4)))
-           (color-pair (if active-p '(:cyan :black) '(:white :black)))
-           (border-attr (if active-p '(:bold) '(:dim))))
-      ;; Draw colored outline
-      (crt:draw-rectangle win 0 0 h w :color-pair color-pair :attributes border-attr)
-      (crt:add-string win " Output " :y 0 :x 2 :color-pair color-pair :attributes border-attr)
-      ;; Render content inside outline
-      (let* ((lines (output-state-lines state))
-             (n (length lines))
-             (max-offset (max 0 (- n inner-h)))
-             (offset (min (max 0 (output-state-scroll-offset state)) max-offset))
-             (start-idx (if (<= n inner-h) 0 (max 0 (min (1- n) (- n inner-h offset)))))
-             (end-idx (min n (+ start-idx inner-h)))
-             (visible (if (and lines (<= 0 start-idx end-idx n))
-                          (subseq lines start-idx end-idx)
-                          nil)))
-        (setf (output-state-scroll-offset state) offset)
-        (loop for line in visible
-              for y from 1 to inner-h do
-                (render-styled-line win line y 2 inner-w)))
-      (crt:refresh win))))
+    (bt:with-lock-held (*output-lock*)
+      (crt:clear win)
+      (let* ((h (max 3 (or (crt:height win) 3)))
+             (w (max 3 (or (crt:width win) 3)))
+             (inner-h (max 1 (- h 2)))
+             (inner-w (max 1 (- w 4)))
+             (color-pair (if active-p '(:cyan :black) '(:white :black)))
+             (border-attr (if active-p '(:bold) '(:dim))))
+        ;; Draw colored outline
+        (crt:draw-rectangle win 0 0 h w :color-pair color-pair :attributes border-attr)
+        (crt:add-string win " Output " :y 0 :x 2 :color-pair color-pair :attributes border-attr)
+        ;; Render content inside outline (with last two tool calls expanded up to 20 lines)
+        (let* ((raw-lines (output-state-lines state))
+               (lines (expand-tool-calls raw-lines))
+               (n (length lines))
+               (max-offset (max 0 (- n inner-h)))
+               (offset (min (max 0 (output-state-scroll-offset state)) max-offset))
+               (start-idx (if (<= n inner-h) 0 (max 0 (min (1- n) (- n inner-h offset)))))
+               (end-idx (min n (+ start-idx inner-h)))
+               (visible (if (and lines (<= 0 start-idx end-idx n))
+                            (subseq lines start-idx end-idx)
+                            nil)))
+          (setf (output-state-scroll-offset state) offset)
+          (loop for line in visible
+                for y from 1 to inner-h do
+                  (render-styled-line win line y 2 inner-w)))
+        (crt:refresh win)))))
 
 (defun add-modal-prompt (prompt modals)
   "Adds PROMPT to the output modal. If already thinking, adds as queued line.
    If not thinking, adds as normal prompt and adds [Thinking...]."
   (let ((out-modal (find-modal :output modals)))
     (when out-modal
+      (let* ((state (modal-data out-modal)))
+        (when state
+          (bt:with-lock-held (*output-lock*)
+            (let* ((already-thinking (some #'thinking-line-p (output-state-lines state)))
+                   (new-line (if already-thinking
+                                 (make-queued-line prompt)
+                                 (list (list (format nil "> ~a" prompt) nil nil)))))
+              (if already-thinking
+                  (setf (output-state-lines state)
+                        (append (output-state-lines state) (list new-line)))
+                  (setf (output-state-lines state)
+                        (append (output-state-lines state) (list new-line (copy-tree *thinking-line*)))))
+              (setf (output-state-scroll-offset state) 0))))
+        (let ((win (modal-window out-modal))
+              (active-p (eq out-modal (current-modal modals))))
+          (when win
+            (render-output-window win state active-p)))))))
+
+(defun add-modal-tool-call (name args result modals)
+  "Inserts a (:tool-call name args result) line before [Thinking...] in the output modal."
+  (let ((out-modal (find-modal :output modals)))
+    (when out-modal
       (let* ((state (modal-data out-modal))
-             (already-thinking (some #'thinking-line-p (output-state-lines state)))
-             (new-line (if already-thinking
-                           (make-queued-line prompt)
-                           (list (list (format nil "> ~a" prompt) nil nil)))))
-        (if already-thinking
-            (setf (output-state-lines state)
-                  (append (output-state-lines state) (list new-line)))
-            (setf (output-state-lines state)
-                  (append (output-state-lines state) (list new-line (copy-tree *thinking-line*)))))
-        (setf (output-state-scroll-offset state) 0)
+             (tool-line (make-tool-call-line name args result))
+             (new-lines nil)
+             (inserted nil))
+        (when state
+          (bt:with-lock-held (*output-lock*)
+            (dolist (line (output-state-lines state))
+              (cond
+                ((and (thinking-line-p line) (not inserted))
+                 (setf inserted t)
+                 (push tool-line new-lines)
+                 (push line new-lines))
+                (t
+                 (push line new-lines))))
+            (unless inserted
+              (push tool-line new-lines))
+            (setf (output-state-lines state) (nreverse new-lines))
+            (setf (output-state-scroll-offset state) 0)))
         (let ((win (modal-window out-modal))
               (active-p (eq out-modal (current-modal modals))))
           (when win
@@ -249,9 +364,11 @@
     (when out-modal
       (let* ((state (modal-data out-modal))
              (reply-lines (parse-markdown-to-spans (string reply))))
-        (setf (output-state-lines state)
-              (commit-reply-to-lines (output-state-lines state) reply-lines))
-        (setf (output-state-scroll-offset state) 0)
+        (when state
+          (bt:with-lock-held (*output-lock*)
+            (setf (output-state-lines state)
+                  (commit-reply-to-lines (output-state-lines state) reply-lines))
+            (setf (output-state-scroll-offset state) 0)))
         (let ((win (modal-window out-modal))
               (active-p (eq out-modal (current-modal modals))))
           (when win
@@ -265,9 +382,11 @@
                             (parse-markdown-to-spans (string text))
                             (mapcar (lambda (l) (list (list l nil nil)))
                                     (uiop:split-string (string text) :separator '(#\Newline))))))
-        (setf (output-state-lines state)
-              (append (output-state-lines state) new-lines))
-        (setf (output-state-scroll-offset state) 0)
+        (when state
+          (bt:with-lock-held (*output-lock*)
+            (setf (output-state-lines state)
+                  (append (output-state-lines state) new-lines))
+            (setf (output-state-scroll-offset state) 0)))
         (let ((win (modal-window out-modal))
               (active-p (eq out-modal (current-modal modals))))
           (when win
@@ -279,8 +398,10 @@
       (let ((state (modal-data out-modal))
             (win (modal-window out-modal))
             (active-p (eq out-modal (current-modal modals))))
-        (setf (output-state-lines state) nil)
-        (setf (output-state-scroll-offset state) 0)
+        (when state
+          (bt:with-lock-held (*output-lock*)
+            (setf (output-state-lines state) nil)
+            (setf (output-state-scroll-offset state) 0)))
         (when win
           (render-output-window win state active-p))))))
 
@@ -289,7 +410,8 @@
          (win (modal-window modal))
          (active-p (eq modal (current-modal modals))))
     (when (and state win)
-      (incf (output-state-scroll-offset state) n)
+      (bt:with-lock-held (*output-lock*)
+        (incf (output-state-scroll-offset state) n))
       (render-output-window win state active-p))))
 
 (defun scroll-output-down (modal modals &optional (n 1))
@@ -297,9 +419,10 @@
          (win (modal-window modal))
          (active-p (eq modal (current-modal modals))))
     (when (and state win)
-      (decf (output-state-scroll-offset state) n)
-      (when (< (output-state-scroll-offset state) 0)
-        (setf (output-state-scroll-offset state) 0))
+      (bt:with-lock-held (*output-lock*)
+        (decf (output-state-scroll-offset state) n)
+        (when (< (output-state-scroll-offset state) 0)
+          (setf (output-state-scroll-offset state) 0)))
       (render-output-window win state active-p))))
 
 (defun set-output-bindings (modal)

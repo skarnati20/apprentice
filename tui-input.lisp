@@ -80,6 +80,8 @@
           (progn
             (add-modal-prompt trimmed modals)
             (enqueue-chat-message trimmed
+                                  :on-tool-call (lambda (name args result)
+                                                  (add-modal-tool-call name args result modals))
                                   :on-completion (lambda (reply)
                                                    (on-completion reply modals))))))))
 

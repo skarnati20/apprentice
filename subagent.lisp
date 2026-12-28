@@ -27,18 +27,20 @@
 
 (defparameter *max-parallel-subagents* 3)
 
-(defun run-subagent-1 (task limit turns)
+(defun run-subagent-1 (task limit turns &optional on-tool-call)
   "Runs one subagent with TASK, limited to TURNS, response truncated to LIMIT."
   (let ((tools (remove-if (lambda (tl)
 			    (member (tool-name tl) *subagent-tool-names*
 				    :test #'string=))
 			  *subagent-tools*)))
     (note-subagent-call)
-    (when *show-tool-calls*
+    (when on-tool-call
+      (ignore-errors (funcall on-tool-call "subagent" (list :task task) nil)))
+    (when (and *show-tool-calls* (not on-tool-call))
       (bt:with-lock-held (*trace-lock*)
         (format t "~&⇢ subagent (~a, ~(~a~) loop, ~a turns): ~a~%"
-	        (model-name *subagent-model*) *subagent-loop*
-	        (or turns *subagent-max-turns*) task)
+		(model-name *subagent-model*) *subagent-loop*
+		(or turns *subagent-max-turns*) task)
         (finish-output)))
     (destructuring-bind (content msgs)
 	(funcall (resolve-loop *subagent-loop*) task
@@ -46,14 +48,15 @@
 		 :system-prompt *subagent-prompt*
 		 :system *subagent-prompt*
 		 :tools tools
-		 :max-turns (or turns *subagent-max-turns*))
+		 :max-turns (or turns *subagent-max-turns*)
+		 :on-tool-call on-tool-call)
       (declare (ignore msgs))
       (truncate-output (if (and (stringp content) (string/= content ""))
 			   content
 			   "(the subagent returned no report)")
 		       limit))))
 
-(defun run-subagents (tasks limit turns)
+(defun run-subagents (tasks limit turns &optional on-tool-call)
   "Run multiple TASKS on subagents, *MAX-PARALLEL-SUBAGENTS* at a time."
   (let* ((tasks (if (stringp tasks)
 		    (list tasks)
@@ -61,7 +64,7 @@
 	 (n (length tasks)))
     (cond
       ((zerop n) "No tasks were given. Send tasks as a list of strings.")
-      ((= n 1) (run-subagent-1 (first tasks) limit turns))
+      ((= n 1) (run-subagent-1 (first tasks) limit turns on-tool-call))
       (t
        (let ((vec     (coerce tasks 'vector))
 	     (results (make-array n :initial-element nil))
@@ -94,7 +97,7 @@
 				    (*show-tool-calls*    show))
 				(setf (aref results i)
 				      (handler-case
-					  (run-subagent-1 (aref vec i) limit turns)
+					  (run-subagent-1 (aref vec i) limit turns on-tool-call)
 					(error (e)
 					  (format nil "Subagent failed: ~a" e))))))
 			    :name "apprentice-subagent")))))

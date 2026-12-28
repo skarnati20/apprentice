@@ -33,23 +33,25 @@
 
 (defparameter *max-parallel-calls* 1)
 
-(defun call-triple (call tools out)
+(defun call-triple (call tools out &optional on-tool-call)
   "One call run and traced, as its (ID NAME OUTPUT) triple."
   (let* ((name   (tool-call-name call))
 	 (args   (tool-call-args call))
 	 (result (handler-case (tool-output name args tools)
 		   (error (e) (format nil "Tool ~a failed: ~a" name e)))))
-    (when *show-tool-calls*
+    (when on-tool-call
+      (ignore-errors (funcall on-tool-call name args result)))
+    (when (and *show-tool-calls* (not on-tool-call))
       (bt:with-lock-held (*trace-lock*)
         (format out "~&→ ~a ~s~%~a~%" name args result)
         (finish-output out)))
     (list (tool-call-id call) name result)))
 
-(defun run-calls (calls tools)
+(defun run-calls (calls tools &optional on-tool-call)
   "List of (ID NAME OUTPUT) per call, in the order CALLS were given even
    when they run at once."
   (if (or (<= *max-parallel-calls* 1) (null (rest calls)))
-      (mapcar (lambda (c) (call-triple c tools *standard-output*)) calls)
+      (mapcar (lambda (c) (call-triple c tools *standard-output* on-tool-call)) calls)
       (let* ((vec     (coerce calls 'vector))
 	     (n       (length vec))
 	     (results (make-array n :initial-element nil))
@@ -60,29 +62,29 @@
 	     (model   *subagent-model*)
 	     (kit     *subagent-tools*)
 	     (show    *show-tool-calls*))
-	(loop for start from 0 below n by *max-parallel-calls*
-	      do (mapc
-		  #'bt:join-thread
-		  (loop for i from start
-			  below (min n (+ start *max-parallel-calls*))
-			collect
-			(let ((i i))
-			  (bt:make-thread
-			   (lambda ()
-			     (let ((*allowed-dirs*   dirs)
-				   (*anchor-dir*     anchor)
-				   (*anchors*        anchors)
-				   (*subagent-model* model)
-				   (*subagent-tools* kit)
-				   (*show-tool-calls* show))
-			       (setf (aref results i)
-				     (call-triple (aref vec i) tools out))))
-			   :name "apprentice-tool-call")))))
-	(coerce results 'list))))
+		(loop for start from 0 below n by *max-parallel-calls*
+		      do (mapc
+			  #'bt:join-thread
+			  (loop for i from start
+				  below (min n (+ start *max-parallel-calls*))
+				collect
+				(let ((i i))
+				  (bt:make-thread
+				   (lambda ()
+				     (let ((*allowed-dirs*   dirs)
+					   (*anchor-dir*     anchor)
+					   (*anchors*        anchors)
+					   (*subagent-model* model)
+					   (*subagent-tools* kit)
+					   (*show-tool-calls* show))
+				       (setf (aref results i)
+					     (call-triple (aref vec i) tools out on-tool-call))))
+				   :name "apprentice-tool-call")))))
+		(coerce results 'list))))
 
 (defparameter *loop-keys*
   '(:model :system-prompt :system :tools :max-turns :history
-    :max-parallel-calls :escalate-after)
+    :max-parallel-calls :escalate-after :on-tool-call)
   "Keys the loops consume themselves. CHECK-OPTIONS rejects any option
    the model does not declare, so these must not reach it.")
 
@@ -121,6 +123,7 @@
 			(tools *standard-tools*)
 			(max-turns 50)
 			(history nil)
+			(on-tool-call nil)
 		      &allow-other-keys)
   (let ((opts (model-options options))
 	(msgs (seed-messages system-prompt prompt history)))
@@ -132,7 +135,7 @@
 	(if (turn-calls turn)
 	    (setf msgs (append msgs (list (make-turn
 					   :role :tool-results
-					   :results (run-calls (turn-calls turn) tools)))))
+					   :results (run-calls (turn-calls turn) tools on-tool-call)))))
 	    (return (list (turn-text turn) msgs))))
 	  finally (return (apply #'force-final-answer
 				 model msgs max-turns opts)))))
@@ -150,6 +153,7 @@
 			    (tools *little-coder-tools*)
 			    (max-turns 20)
 			    (history nil)
+			    (on-tool-call nil)
 			  &allow-other-keys)
   (let ((opts (model-options options :thinking))
 	(msgs (seed-messages system prompt history)))
@@ -170,12 +174,12 @@
 	     (if (turn-calls retry)
 		 (setf msgs (append msgs (list (make-turn
 						:role :tool-results
-						:results (run-calls (turn-calls retry) tools)))))
+						:results (run-calls (turn-calls retry) tools on-tool-call)))))
 		 (return (list (turn-text retry) msgs)))))
 	  ((turn-calls turn)
 	   (setf msgs (append msgs (list (make-turn
 					  :role :tool-results
-					  :results (run-calls (turn-calls turn) tools))))))
+					  :results (run-calls (turn-calls turn) tools on-tool-call))))))
 	  (t (return (list (turn-text turn) msgs)))))
 	  finally (return (apply #'force-final-answer
 				 model msgs max-turns :thinking nil opts)))))
@@ -198,6 +202,7 @@
 			  (history nil)
 			  (max-parallel-calls 3)
 			  (escalate-after *escalate-after*)
+			  (on-tool-call nil)
 			&allow-other-keys)
   "The standard loop with one addition: once ESCALATE-AFTER subagent
    tasks have run, the primary is handed the standard tool kit."
@@ -220,7 +225,7 @@
 	  (if (turn-calls turn)
 	      (setf msgs (append msgs (list (make-turn
 					     :role :tool-results
-					     :results (run-calls (turn-calls turn) kit)))))
+					     :results (run-calls (turn-calls turn) kit on-tool-call)))))
 	      (return (list (turn-text turn) msgs)))))
 	  finally (return (apply #'force-final-answer
 				 model msgs max-turns opts)))))

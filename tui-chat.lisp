@@ -11,7 +11,7 @@
 
 
 (defun tui-chat (prompt &key on-token on-tool-call on-completion)
-  (declare (ignore on-token on-tool-call on-completion))
+  (declare (ignore on-token on-completion))
   (let ((loop-fn (resolve-loop *loop*))
         (convo (ensure-conversation)))
     (if loop-fn
@@ -25,10 +25,11 @@
           (destructuring-bind (content msgs)
               (apply loop-fn prompt
                      :history (conversation-chat-history convo)
+                     :on-tool-call on-tool-call
                      (unwrap-options *options*))
             (setf (conversation-chat-history convo) msgs)
             (setf *chat-history* msgs)
-            (format t "~a" content)))
+            content))
         (error "Unknown loop: ~a" *loop*))))
 
 
@@ -47,16 +48,23 @@
                        (progn
                          (setf *chat-processing* nil)
                          (return))))
-                 (let ((reply (with-output-to-string (*standard-output*)
-                                (handler-case
-                                    (tui-chat next-prompt
-                                              :on-token on-token
-                                              :on-tool-call on-tool-call
-                                              :on-completion on-completion)
-                                  (error (c)
-                                    (format t "Error: ~a" c))))))
+                 (let* ((stdout-capture (make-string-output-stream))
+                        (reply (handler-case
+                                   (let ((*standard-output* stdout-capture)
+                                         (*error-output* stdout-capture))
+                                     (tui-chat next-prompt
+                                               :on-token on-token
+                                               :on-tool-call on-tool-call
+                                               :on-completion on-completion))
+                                 (error (c)
+                                   (format nil "Error: ~a" c))))
+                        (warnings (string-trim '(#\Space #\Tab #\Newline)
+                                               (get-output-stream-string stdout-capture)))
+                        (final-reply (if (plusp (length warnings))
+                                         (format nil "*~a*~%~%~a" warnings reply)
+                                         reply)))
                    (when on-completion
-                     (ignore-errors (funcall on-completion reply)))))))
+                     (ignore-errors (funcall on-completion final-reply)))))))
            :name "tui-chat-worker"))))
 
 
