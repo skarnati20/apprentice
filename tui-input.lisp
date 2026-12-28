@@ -15,21 +15,31 @@
 
 (defvar *current-modals* nil)
 
-(defun stop-current-processing ()
+(defun stop-current-processing (&optional (modals *current-modals*))
   (bt:with-lock-held (*tui-chat-lock*)
     (setf *message-queue* nil)
     (setf *chat-processing* nil))
   (when (and *chat-thread* (bt:thread-alive-p *chat-thread*))
     (ignore-errors (bt:destroy-thread *chat-thread*)))
-  (setf *chat-thread* nil))
+  (setf *chat-thread* nil)
+  (when modals
+    (let ((out-modal (find-modal :output modals)))
+      (when out-modal
+        (let ((state (modal-data out-modal)))
+          (when state
+            (setf (output-state-lines state)
+                  (remove-if #'thinking-line-p (output-state-lines state)))
+            (let ((win (modal-window out-modal)))
+              (when win
+                (render-output-window win state (eq out-modal (current-modal modals)))))))))))
 
 (defun on-completion (reply &optional (modals *current-modals*))
   (when (and reply (not (string= reply "")))
     (cond
       ((listp modals)
-       (add-modal-output reply modals))
+       (commit-modal-reply reply modals))
       ((and (modal-p modals) (eq (modal-id modals) :output))
-       (add-modal-output reply (list modals)))
+       (commit-modal-reply reply (list modals)))
       (t nil))))
 
 (defun on-chat-completion (reply &optional (modals *current-modals*))
@@ -66,9 +76,9 @@
             (add-modal-output (format nil "> ~a" trimmed) modals :markdown nil)
             (when (and res (not (string= res "")))
               (add-modal-output (format nil "~a" res) modals)))
-          ;; Normal input: display prompt in output and enqueue chat message
+          ;; Normal chat input: add prompt (and thinking/queued line) directly to data, then enqueue
           (progn
-            (add-modal-output (format nil "> ~a" trimmed) modals :markdown nil)
+            (add-modal-prompt trimmed modals)
             (enqueue-chat-message trimmed
                                   :on-completion (lambda (reply)
                                                    (on-completion reply modals))))))))

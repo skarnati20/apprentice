@@ -10,6 +10,44 @@
   (lines nil)
   (scroll-offset 0))
 
+(defparameter *thinking-line*
+  '(:thinking (("[Thinking...]" (:bold) :cyan))))
+
+(defun thinking-line-p (line)
+  (and (consp line) (eq (car line) :thinking)))
+
+(defun queued-line-p (line)
+  (and (consp line) (eq (car line) :queued)))
+
+(defun make-queued-line (prompt)
+  (list :queued prompt))
+
+(defun un-queue-line (queued-line)
+  "Promotes a (:queued prompt) into a normal active prompt line."
+  (list (list (format nil "> ~a" (second queued-line)) nil nil)))
+
+(defun commit-reply-to-lines (lines new-reply-lines)
+  "Replaces the [Thinking...] line with NEW-REPLY-LINES.
+   If there are queued lines following it, promotes the first queued line to normal text
+   and places [Thinking...] after it."
+  (let ((result nil)
+        (thinking-seen nil)
+        (promoted nil))
+    (dolist (line lines)
+      (cond
+        ((thinking-line-p line)
+         (setf thinking-seen t)
+         (setf result (append result new-reply-lines)))
+        ((and thinking-seen (not promoted) (queued-line-p line))
+         (setf promoted t)
+         (setf result (append result (list (un-queue-line line)
+                                           (copy-tree *thinking-line*)))))
+        (t
+         (setf result (append result (list line))))))
+    (unless thinking-seen
+      (setf result (append result new-reply-lines)))
+    result))
+
 (defun parse-markdown-to-spans (text)
   "Parses markdown TEXT and returns a list of lines, where each line is a list of (text attrs fg) spans."
   (let ((all-lines nil)
@@ -127,9 +165,17 @@
                   (uiop:split-string (string text) :separator '(#\Newline))))))))
 
 (defun render-styled-line (win line y start-x max-w)
-  "Renders a line (string or list of (text attrs fg) spans) at row Y starting at START-X up to MAX-W."
+  "Renders a line (string, tagged line, or list of (text attrs fg) spans) at row Y starting at START-X up to MAX-W."
   (cond
     ((null line) nil)
+    ((thinking-line-p line)
+     ;; Render the thinking spans
+     (render-styled-line win (second line) y start-x max-w))
+    ((queued-line-p line)
+     ;; Render the queued prompt in dim grey directly from the prompt string
+     (let* ((prompt (format nil "> ~a" (second line)))
+            (truncated (if (> (length prompt) max-w) (subseq prompt 0 max-w) prompt)))
+       (crt:add-string win truncated :y y :x start-x :attributes '(:dim) :fgcolor :white)))
     ((stringp line)
      (let ((truncated (if (> (length line) max-w) (subseq line 0 max-w) line)))
        (crt:add-string win truncated :y y :x start-x)))
@@ -175,6 +221,41 @@
               for y from 1 to inner-h do
                 (render-styled-line win line y 2 inner-w)))
       (crt:refresh win))))
+
+(defun add-modal-prompt (prompt modals)
+  "Adds PROMPT to the output modal. If already thinking, adds as queued line.
+   If not thinking, adds as normal prompt and adds [Thinking...]."
+  (let ((out-modal (find-modal :output modals)))
+    (when out-modal
+      (let* ((state (modal-data out-modal))
+             (already-thinking (some #'thinking-line-p (output-state-lines state)))
+             (new-line (if already-thinking
+                           (make-queued-line prompt)
+                           (list (list (format nil "> ~a" prompt) nil nil)))))
+        (if already-thinking
+            (setf (output-state-lines state)
+                  (append (output-state-lines state) (list new-line)))
+            (setf (output-state-lines state)
+                  (append (output-state-lines state) (list new-line (copy-tree *thinking-line*)))))
+        (setf (output-state-scroll-offset state) 0)
+        (let ((win (modal-window out-modal))
+              (active-p (eq out-modal (current-modal modals))))
+          (when win
+            (render-output-window win state active-p)))))))
+
+(defun commit-modal-reply (reply modals)
+  "Replaces [Thinking...] with the formatted reply, promoting the next queued line if any."
+  (let ((out-modal (find-modal :output modals)))
+    (when out-modal
+      (let* ((state (modal-data out-modal))
+             (reply-lines (parse-markdown-to-spans (string reply))))
+        (setf (output-state-lines state)
+              (commit-reply-to-lines (output-state-lines state) reply-lines))
+        (setf (output-state-scroll-offset state) 0)
+        (let ((win (modal-window out-modal))
+              (active-p (eq out-modal (current-modal modals))))
+          (when win
+            (render-output-window win state active-p)))))))
 
 (defun add-modal-output (text modals &key (markdown t))
   (let ((out-modal (find-modal :output modals)))

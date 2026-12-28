@@ -230,11 +230,13 @@
   (crt:with-screen (scr :input-echoing nil
                         :cursor-visible t
                         :enable-colors t)
-    (ignore-errors (crt:set-mouse-event '(:all-mouse-events)))
+    (ignore-errors (crt:set-mouse-event nil))
     (let ((modals (init-modals scr)))
       (unwind-protect
            (catch 'tui-exit
-             (run-loop scr modals))
+             (handler-case
+                 (run-loop scr modals)
+               #+sbcl (sb-sys:interactive-interrupt () nil)))
         (ignore-errors (crt:set-mouse-event nil))
         (stop-current-processing)
         (close-modals modals)))))

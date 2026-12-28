@@ -56,7 +56,7 @@
                                   (error (c)
                                     (format t "Error: ~a" c))))))
                    (when on-completion
-                     (funcall on-completion reply))))))
+                     (ignore-errors (funcall on-completion reply)))))))
            :name "tui-chat-worker"))))
 
 
