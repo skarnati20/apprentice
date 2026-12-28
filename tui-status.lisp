@@ -58,7 +58,7 @@
                  :id :status
                  :window win
                  :text-p nil
-                 :activatable-p t
+                 :activatable-p nil
                  :geometry-fn (lambda (sh sw) (declare (ignore sh sw)) (list y x h w))
                  :render-fn (lambda (m scr &optional modals)
                               (declare (ignore scr))
