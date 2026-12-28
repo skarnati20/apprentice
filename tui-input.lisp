@@ -185,10 +185,6 @@
                      (lambda (&rest args)
                        (declare (ignore args))
                        (throw 'modal-action :switch-modal)))
-  (add-modal-binding modal #\Tab
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal)))
   (add-modal-binding modal :escape
                      (lambda (&rest args)
                        (declare (ignore args))

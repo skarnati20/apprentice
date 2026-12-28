@@ -29,24 +29,6 @@
         (crt:add-string win disp-str :y 1 :x 2))
       (crt:refresh win))))
 
-(defun set-status-bindings (modal)
-  (add-modal-binding modal (list (code-char 24) #\o)
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal)))
-  (add-modal-binding modal #\Tab
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal)))
-  (add-modal-binding modal :escape
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal)))
-  (add-modal-binding modal #\q
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal))))
-
 (defun create-status-modal (h w &optional (y 0) (x 0))
   (let* ((win (make-instance 'crt:window
                              :height h
@@ -66,5 +48,4 @@
                                     (active-p (eq m (current-modal modals))))
                                 (when w
                                   (render-status-window w active-p)))))))
-    (set-status-bindings modal)
     modal))

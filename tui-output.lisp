@@ -457,22 +457,6 @@
   (add-modal-binding modal (list (code-char 24) #\o)
                      (lambda (&rest args)
                        (declare (ignore args))
-                       (throw 'modal-action :switch-modal)))
-  (add-modal-binding modal #\Tab
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal)))
-  (add-modal-binding modal :escape
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal)))
-  (add-modal-binding modal #\i
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal)))
-  (add-modal-binding modal #\q
-                     (lambda (&rest args)
-                       (declare (ignore args))
                        (throw 'modal-action :switch-modal))))
 
 (defun create-output-modal (h w &optional (y 0) (x 0))
