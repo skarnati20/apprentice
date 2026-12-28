@@ -88,25 +88,32 @@
 (defun render-input-window (win state active-p)
   (when win
     (crt:clear win)
-    (let* ((h (max 3 (or (crt:height win) 3)))
-           (w (max 3 (or (crt:width win) 3)))
+    (let* ((h (or (crt:height win) 0))
+           (w (or (crt:width win) 0))
            (color-pair (if active-p '(:cyan :black) '(:white :black)))
            (border-attr (if active-p '(:bold) '(:dim))))
       ;; Draw colored outline
-      (crt:draw-rectangle win 0 0 h w :color-pair color-pair :attributes border-attr)
-      (crt:add-string win " Input " :y 0 :x 2 :color-pair color-pair :attributes border-attr)
+      (draw-box-outline win " Input " color-pair border-attr)
       ;; Render content inside outline
-      (crt:add-string win "> " :y 1 :x 2)
-      (let* ((buf (input-state-buffer state))
-             (pos (input-state-cursor-pos state))
-             (inner-w (max 1 (- w 6)))
-             (disp-buf (if (> (length buf) inner-w)
-                           (subseq buf (- (length buf) inner-w))
-                           buf))
-             (disp-pos (min pos inner-w)))
-        (crt:add-string win disp-buf :y 1 :x 4)
-        (when active-p
-          (crt:move win 1 (+ 4 disp-pos))))
+      (cond
+        ((and (>= h 3) (>= w 7))
+         (crt:add-string win "> " :y 1 :x 2)
+         (let* ((buf (input-state-buffer state))
+                (pos (input-state-cursor-pos state))
+                (inner-w (- w 6))
+                (disp-buf (if (> (length buf) inner-w)
+                              (subseq buf (- (length buf) inner-w))
+                              buf))
+                (disp-pos (min pos inner-w)))
+           (crt:add-string win disp-buf :y 1 :x 4)
+           (when active-p
+             (crt:move win 1 (+ 4 disp-pos)))))
+        ((and (>= h 3) (>= w 4))
+         (crt:add-string win ">" :y 1 :x 2)
+         (when active-p
+           (crt:move win 1 2)))
+        (active-p
+         (crt:move win 0 0)))
       (crt:refresh win))))
 
 (defun input-submit (modal modals)
@@ -204,7 +211,7 @@
                  :text-p t
                  :activatable-p t
                  :data state
-                 :geometry-fn (lambda (sh sw) (declare (ignore sh sw)) (list y x h w))
+                 :geometry-fn (lambda (sh sw) (nth-value 1 (compute-layout sh sw)))
                  :render-fn (lambda (m scr &optional modals)
                               (declare (ignore scr))
                               (let ((w (modal-window m))

@@ -6,8 +6,6 @@
 ;;;; Output Modal
 
 
-(defvar *output-lock* (bt:make-lock "tui-output-lock"))
-
 (defstruct output-state
   (lines nil)
   (scroll-offset 0))
@@ -211,101 +209,104 @@
 
 (defun render-styled-line (win line y start-x max-w)
   "Renders a line (string, tagged line, or list of (text attrs fg) spans) at row Y starting at START-X up to MAX-W."
-  (cond
-    ((null line) nil)
-    ((thinking-line-p line)
-     ;; Render the thinking spans
-     (render-styled-line win (second line) y start-x max-w))
-    ((queued-line-p line)
-     ;; Render the queued prompt in dim grey directly from the prompt string
-     (let* ((prompt (format nil "> ~a" (second line)))
-            (truncated (if (> (length prompt) max-w) (subseq prompt 0 max-w) prompt)))
-       (crt:add-string win truncated :y y :x start-x :attributes '(:dim) :fgcolor :white)))
-    ((and (consp line) (eq (car line) :tool-call-header))
-     ;; Render a tool call header: "→ name args" on a single strictly-bounded row
-     (destructuring-bind (tag name args) line
-       (declare (ignore tag))
-       (let* ((prefix "→ ")
-              (name-str (format nil "~a " name))
-              (raw-args (let ((*print-pretty* nil))
-                          (if (stringp args) args (format nil "~s" args))))
-              (args-str (one-line raw-args))
-              (x start-x))
-         (crt:add-string win prefix :y y :x x :attributes '(:bold) :fgcolor :cyan)
-         (incf x (length prefix))
-         (when (< x (+ start-x max-w))
-           (let ((avail (- (+ start-x max-w) x)))
-             (crt:add-string win (if (> (length name-str) avail) (subseq name-str 0 avail) name-str)
-                             :y y :x x :attributes '(:bold) :fgcolor :yellow)
-             (incf x (min (length name-str) avail))))
-         (when (< x (+ start-x max-w))
-           (let ((avail (- (+ start-x max-w) x)))
-             (crt:add-string win (if (> (length args-str) avail) (subseq args-str 0 avail) args-str)
-                             :y y :x x :attributes '(:dim) :fgcolor :white))))))
-    ((and (consp line) (eq (car line) :tool-call-output))
-     ;; Render an expanded tool call output line: "  │ line"
-     (destructuring-bind (tag text) line
-       (declare (ignore tag))
-       (let* ((prefix "  │ ")
-              (raw-text (if (stringp text) text (format nil "~a" text)))
-              (clean-text (one-line raw-text))
-              (avail (max 0 (- max-w (length prefix))))
-              (truncated (if (> (length clean-text) avail) (subseq clean-text 0 avail) clean-text)))
-         (crt:add-string win prefix :y y :x start-x :attributes '(:dim) :fgcolor :cyan)
-         (when (plusp (length truncated))
-           (crt:add-string win truncated :y y :x (+ start-x (length prefix))
-                           :attributes '(:dim) :fgcolor :white)))))
-    ((tool-call-line-p line)
-     ;; Fallback for unexpanded tool call: render header
-     (destructuring-bind (tag name args result) line
-       (declare (ignore tag result))
-       (render-styled-line win (list :tool-call-header name args) y start-x max-w)))
-    ((stringp line)
-     (let ((truncated (if (> (length line) max-w) (subseq line 0 max-w) line)))
-       (crt:add-string win truncated :y y :x start-x)))
-    ((listp line)
-     (let ((cur-x start-x)
-           (limit (+ start-x max-w)))
-       (dolist (span line)
-         (when (< cur-x limit)
-           (destructuring-bind (str attrs fg) span
-             (let* ((avail (- limit cur-x))
-                    (chunk (if (> (length str) avail) (subseq str 0 avail) str)))
-               (when (plusp (length chunk))
-                 (crt:add-string win chunk
-                                 :y y :x cur-x
-                                 :attributes attrs
-                                 :fgcolor fg)
-                 (incf cur-x (length chunk)))))))))))
+  (when (plusp max-w)
+    (cond
+      ((null line) nil)
+      ((thinking-line-p line)
+       ;; Render the thinking spans
+       (render-styled-line win (second line) y start-x max-w))
+      ((queued-line-p line)
+       ;; Render the queued prompt in dim grey directly from the prompt string
+       (let* ((prompt (format nil "> ~a" (second line)))
+              (truncated (if (> (length prompt) max-w) (subseq prompt 0 max-w) prompt)))
+         (crt:add-string win truncated :y y :x start-x :attributes '(:dim) :fgcolor :white)))
+      ((and (consp line) (eq (car line) :tool-call-header))
+       ;; Render a tool call header: "→ name args" on a single strictly-bounded row
+       (destructuring-bind (tag name args) line
+         (declare (ignore tag))
+         (let* ((prefix "→ ")
+                (disp-prefix (if (> (length prefix) max-w) (subseq prefix 0 max-w) prefix))
+                (name-str (format nil "~a " name))
+                (raw-args (let ((*print-pretty* nil))
+                            (if (stringp args) args (format nil "~s" args))))
+                (args-str (one-line raw-args))
+                (x start-x))
+           (crt:add-string win disp-prefix :y y :x x :attributes '(:bold) :fgcolor :cyan)
+           (incf x (length disp-prefix))
+           (when (< x (+ start-x max-w))
+             (let ((avail (- (+ start-x max-w) x)))
+               (crt:add-string win (if (> (length name-str) avail) (subseq name-str 0 avail) name-str)
+                               :y y :x x :attributes '(:bold) :fgcolor :yellow)
+               (incf x (min (length name-str) avail))))
+           (when (< x (+ start-x max-w))
+             (let ((avail (- (+ start-x max-w) x)))
+               (crt:add-string win (if (> (length args-str) avail) (subseq args-str 0 avail) args-str)
+                               :y y :x x :attributes '(:dim) :fgcolor :white))))))
+      ((and (consp line) (eq (car line) :tool-call-output))
+       ;; Render an expanded tool call output line: "  │ line"
+       (destructuring-bind (tag text) line
+         (declare (ignore tag))
+         (let* ((prefix "  │ ")
+                (disp-prefix (if (> (length prefix) max-w) (subseq prefix 0 max-w) prefix))
+                (raw-text (if (stringp text) text (format nil "~a" text)))
+                (clean-text (one-line raw-text))
+                (avail (max 0 (- max-w (length disp-prefix))))
+                (truncated (if (> (length clean-text) avail) (subseq clean-text 0 avail) clean-text)))
+           (crt:add-string win disp-prefix :y y :x start-x :attributes '(:dim) :fgcolor :cyan)
+           (when (plusp (length truncated))
+             (crt:add-string win truncated :y y :x (+ start-x (length disp-prefix))
+                             :attributes '(:dim) :fgcolor :white)))))
+      ((tool-call-line-p line)
+       ;; Fallback for unexpanded tool call: render header
+       (destructuring-bind (tag name args result) line
+         (declare (ignore tag result))
+         (render-styled-line win (list :tool-call-header name args) y start-x max-w)))
+      ((stringp line)
+       (let ((truncated (if (> (length line) max-w) (subseq line 0 max-w) line)))
+         (crt:add-string win truncated :y y :x start-x)))
+      ((listp line)
+       (let ((cur-x start-x)
+             (limit (+ start-x max-w)))
+         (dolist (span line)
+           (when (< cur-x limit)
+             (destructuring-bind (str attrs fg) span
+               (let* ((avail (- limit cur-x))
+                      (chunk (if (> (length str) avail) (subseq str 0 avail) str)))
+                 (when (plusp (length chunk))
+                   (crt:add-string win chunk
+                                   :y y :x cur-x
+                                   :attributes attrs
+                                   :fgcolor fg)
+                   (incf cur-x (length chunk))))))))))))
 
 (defun render-output-window (win state active-p)
   (when win
     (bt:with-lock-held (*output-lock*)
       (crt:clear win)
-      (let* ((h (max 3 (or (crt:height win) 3)))
-             (w (max 3 (or (crt:width win) 3)))
-             (inner-h (max 1 (- h 2)))
-             (inner-w (max 1 (- w 4)))
+      (let* ((h (or (crt:height win) 0))
+             (w (or (crt:width win) 0))
+             (inner-h (max 0 (- h 2)))
+             (inner-w (max 0 (- w 4)))
              (color-pair (if active-p '(:cyan :black) '(:white :black)))
              (border-attr (if active-p '(:bold) '(:dim))))
-        ;; Draw colored outline
-        (crt:draw-rectangle win 0 0 h w :color-pair color-pair :attributes border-attr)
-        (crt:add-string win " Output " :y 0 :x 2 :color-pair color-pair :attributes border-attr)
         ;; Render content inside outline (with last two tool calls expanded up to 20 lines)
-        (let* ((raw-lines (output-state-lines state))
-               (lines (expand-tool-calls raw-lines))
-               (n (length lines))
-               (max-offset (max 0 (- n inner-h)))
-               (offset (min (max 0 (output-state-scroll-offset state)) max-offset))
-               (start-idx (if (<= n inner-h) 0 (max 0 (min (1- n) (- n inner-h offset)))))
-               (end-idx (min n (+ start-idx inner-h)))
-               (visible (if (and lines (<= 0 start-idx end-idx n))
-                            (subseq lines start-idx end-idx)
-                            nil)))
-          (setf (output-state-scroll-offset state) offset)
-          (loop for line in visible
-                for y from 1 to inner-h do
-                  (render-styled-line win line y 2 inner-w)))
+        (when (and (plusp inner-h) (plusp inner-w))
+          (let* ((raw-lines (output-state-lines state))
+                 (lines (expand-tool-calls raw-lines))
+                 (n (length lines))
+                 (max-offset (max 0 (- n inner-h)))
+                 (offset (min (max 0 (output-state-scroll-offset state)) max-offset))
+                 (start-idx (if (<= n inner-h) 0 (max 0 (min (1- n) (- n inner-h offset)))))
+                 (end-idx (min n (+ start-idx inner-h)))
+                 (visible (if (and lines (<= 0 start-idx end-idx n))
+                              (subseq lines start-idx end-idx)
+                              nil)))
+            (setf (output-state-scroll-offset state) offset)
+            (loop for line in visible
+                  for y from 1 to inner-h do
+                    (render-styled-line win line y 2 inner-w))))
+        ;; Draw colored outline after content so borders/corners are always intact
+        (draw-box-outline win " Output " color-pair border-attr)
         (crt:refresh win)))))
 
 (defun add-modal-prompt (prompt modals)
@@ -465,7 +466,8 @@
                              :width w
                              :position (list y x)
                              :enable-function-keys t
-                             :enable-scrolling t))
+                             :enable-scrolling nil
+                             :input-blocking t))
          (state (make-output-state))
          (modal (make-modal
                  :id :output
@@ -473,7 +475,7 @@
                  :text-p t
                  :activatable-p t
                  :data state
-                 :geometry-fn (lambda (sh sw) (declare (ignore sh sw)) (list y x h w))
+                 :geometry-fn (lambda (sh sw) (nth-value 0 (compute-layout sh sw)))
                  :render-fn (lambda (m scr &optional modals)
                               (declare (ignore scr))
                               (let ((w (modal-window m))

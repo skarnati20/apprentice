@@ -6,6 +6,55 @@
 ;;;; TUI Abstractions
 
 
+(defvar *output-lock* (bt:make-lock "tui-output-lock"))
+
+
+;; Layout & Drawing Helpers
+
+
+(defun compute-layout (sh sw)
+  "Compute (values output-geom input-geom status-geom), each as (y x h w),
+   fitting strictly inside SH x SW."
+  (let* ((sh (max 1 (or sh 1)))
+         (sw (max 1 (or sw 1)))
+         (status-h 1)
+         (input-h 1)
+         (output-h 1))
+    (cond
+      ((>= sh 9)
+       (setf status-h 3
+             input-h 3
+             output-h (- sh 6)))
+      ((>= sh 3)
+       (setf status-h (min 3 (max 1 (floor sh 3)))
+             input-h (min 3 (max 1 (floor (- sh status-h) 2)))
+             output-h (- sh status-h input-h)))
+      (t
+       (setf output-h sh
+             input-h sh
+             status-h sh)))
+    (let ((out-y 0)
+          (in-y (if (>= sh 3) output-h 0))
+          (st-y (if (>= sh 3) (+ output-h input-h) 0)))
+      (values (list out-y 0 output-h sw)
+              (list in-y 0 input-h sw)
+              (list st-y 0 status-h sw)))))
+
+(defun draw-box-outline (win title color-pair border-attr)
+  "Draw a bordered rectangle around WIN with an optional TITLE, safely bounded to WIN's size."
+  (let ((h (or (crt:height win) 0))
+        (w (or (crt:width win) 0)))
+    (when (and (>= h 2) (>= w 2))
+      (crt:draw-rectangle win 0 0 h w :color-pair color-pair :attributes border-attr)
+      (when (and title (>= w 5))
+        (let* ((max-title (- w 4))
+               (disp-title (if (> (length title) max-title)
+                               (subseq title 0 max-title)
+                               title)))
+          (crt:add-string win disp-title :y 0 :x 2
+                          :color-pair color-pair :attributes border-attr))))))
+
+
 ;; Modals
 
 
@@ -64,6 +113,31 @@
     (when (and m (modal-window m))
       (ignore-errors (close (modal-window m))))))
 
+(defun resize-window-safely (win y x h w)
+  "Safely resize and reposition WIN to (Y X H W) without failing ncurses bounds checks."
+  (let ((h (max 1 h))
+        (w (max 1 w))
+        (y (max 0 y))
+        (x (max 0 x)))
+    (crt:resize win 1 1)
+    (crt:move-window win y x)
+    (setf (crt:geometry win) (list y x h w))))
+
+(defun resize-modals (scr modals)
+  "Adapt all modal windows to the current screen size after a terminal resize."
+  (let ((sh (max 1 (or (crt:height scr) 1)))
+        (sw (max 1 (or (crt:width scr) 1))))
+    (bt:with-lock-held (*output-lock*)
+      (crt:clear scr :redraw t)
+      (crt:mark-for-refresh scr)
+      (dolist (modal modals)
+        (let ((win (modal-window modal))
+              (gfn (modal-geometry-fn modal)))
+          (when (and win gfn)
+            (destructuring-bind (y x h w) (funcall gfn sh sw)
+              (resize-window-safely win y x h w)
+              (crt:touch win))))))))
+
 (defun redraw-modals (scr modals)
   (let ((active (current-modal modals)))
     ;; Render inactive modals first
@@ -80,6 +154,11 @@
 
 
 (defparameter *pending-keymap* nil)
+
+(defun resize-key-p (key)
+  (or (eq key :resize)
+      (and (crt:key-p key)
+           (eq (crt:key-name key) :resize))))
 
 (defun find-handler-for-key (keymap key)
   (let* ((target-map (or *pending-keymap* keymap))
@@ -106,17 +185,19 @@
     (when ev
       (let ((key (if (typep ev 'crt:event) (crt:event-key ev) ev)))
         (when key
-          (let ((handler (find-handler-for-key (modal-keymap active) key)))
-            (cond
-              ((eq handler :prefix)
-               nil)
-              (handler
-               (funcall handler active modals))
-              ((and (eq (modal-id active) :input)
-                    (characterp key)
-                    (graphic-char-p key))
-               (input-insert-char active key))
-              (t nil))))))))
+          (if (resize-key-p key)
+              (resize-modals scr modals)
+              (let ((handler (find-handler-for-key (modal-keymap active) key)))
+                (cond
+                  ((eq handler :prefix)
+                   nil)
+                  (handler
+                   (funcall handler active modals))
+                  ((and (eq (modal-id active) :input)
+                        (characterp key)
+                        (graphic-char-p key))
+                   (input-insert-char active key))
+                  (t nil)))))))))
 
 (defun run-loop (scr modals)
   (redraw-modals scr modals)
@@ -216,15 +297,16 @@
 
 
 (defun init-modals (scr)
-  (let* ((h (crt:height scr))
-         (w (crt:width scr))
-         (input-h 3)
-         (status-h 3)
-         (output-h (max 3 (- h input-h status-h)))
-         (out-modal (create-output-modal output-h w 0 0))
-         (in-modal (create-input-modal input-h w output-h 0))
-         (status-modal (create-status-modal status-h w (+ output-h input-h) 0)))
-    (list in-modal out-modal status-modal)))
+  (let ((sh (max 1 (or (crt:height scr) 1)))
+        (sw (max 1 (or (crt:width scr) 1))))
+    (multiple-value-bind (out-geom in-geom status-geom) (compute-layout sh sw)
+      (destructuring-bind (out-y out-x out-h out-w) out-geom
+        (destructuring-bind (in-y in-x in-h in-w) in-geom
+          (destructuring-bind (st-y st-x st-h st-w) status-geom
+            (let ((out-modal (create-output-modal out-h out-w out-y out-x))
+                  (in-modal (create-input-modal in-h in-w in-y in-x))
+                  (status-modal (create-status-modal st-h st-w st-y st-x)))
+              (list in-modal out-modal status-modal))))))))
 
 (defun start-tui ()
   (crt:with-screen (scr :input-echoing nil
