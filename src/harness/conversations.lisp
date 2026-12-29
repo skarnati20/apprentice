@@ -82,6 +82,13 @@
       (cl-json:decode-json-from-string
        (uiop:read-file-string metadata-path)))))
 
+(defun lisp-to-corrected-json-string (data)
+  (substitute-subseq
+   (lisp-to-json-string data)
+   ":null"
+   ":false"
+   :test #'string=))
+
 (defun write-metadata-file (path id name description &optional last-saved)
   (let* ((metadata-path (resolve-metadata-path path))
          (fields (append (j "id" id

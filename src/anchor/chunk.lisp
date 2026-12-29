@@ -1,6 +1,5 @@
 ;;;; chunk.lisp
 
-
 (in-package :apprentice)
 
 
@@ -47,3 +46,20 @@
 		   (setf start len)
 		   (setf start (- actual-end overlap)))))
     (nreverse chunks)))
+
+(defun offset->line (path offset)
+  "The 1-based line OFFSET falls on in PATH, or NIL if unreadable."
+  (let ((text (read-file-string-safe path)))
+    (when text
+      (1+ (count #\Newline text :end (min offset (length text)))))))
+
+(defun format-chunk-result (result)
+  "One (SCORE . CHUNK) search hit as path:line with its score, then the text."
+  (destructuring-bind (score . chunk) result
+    (let* ((path (chunk-file-path chunk))
+	   (line (offset->line path (chunk-start-offset chunk))))
+      (format nil "~a:~a (similarity ~,2f)~%~a"
+	      path
+	      (or line (format nil "char ~a" (chunk-start-offset chunk)))
+	      score
+	      (chunk-text chunk)))))

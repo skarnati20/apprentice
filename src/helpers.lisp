@@ -6,12 +6,6 @@
 ;;;; Strings
 
 
-(defun starts-with-p (string prefix)
-  "True when STRING begins with PREFIX."
-  (let ((end (length prefix)))
-    (and (<= end (length string))
-         (string= prefix string :end2 end))))
-
 (defun substitute-subseq (string old new &key (test #'eql))
   "Replace every occurrence of OLD in STRING with NEW."
   (let ((pos (search old string :test test)))
@@ -22,19 +16,6 @@
                      (substitute-subseq (subseq string (+ pos (length old)))
                                         old new :test test))
         string)))
-
-(defun count-subseq (needle haystack)
-  "How many non-overlapping times NEEDLE occurs in HAYSTACK. An empty
-   NEEDLE counts as zero rather than looping forever."
-  (if (zerop (length needle))
-      0
-      (loop with count = 0
-	    with start = 0
-	    for pos = (search needle haystack :start2 start)
-	    while pos
-	    do (incf count)
-	       (setf start (+ pos (length needle)))
-	    finally (return count))))
 
 (defun one-line (string)
   "STRING with every run of whitespace collapsed to a single space, so a
@@ -59,31 +40,6 @@
 	      (subseq string 0 limit) (- (length string) limit))))
 
 
-;;;; Lines
-
-
-(defun file-lines (string)
-  "Splits STRING into lines by new-line."
-  (let ((parts (uiop:split-string string :separator (list #\Newline))))
-    (if (and (> (length parts) 1)
-	     (string= (car (last parts)) ""))
-	(values (butlast parts) t)
-	(values parts nil))))
-
-(defun numbered-window (lines from to)
-  "LINES from FROM to TO, inclusive and 1-based, numbered exactly as the
-   READ tool numbers them so the two can be read side by side."
-  (let* ((n  (length lines))
-	 (lo (max 1 from))
-	 (hi (min to n)))
-    (if (> lo hi)
-	""
-	(format nil "~{~a~^~%~}"
-		(loop for line in (subseq lines (1- lo) hi)
-		      for i from lo
-		      collect (format nil "~5d~a~a" i #\Tab line))))))
-
-
 ;;;; Paths
 
 
@@ -93,89 +49,6 @@
 	       #'uiop:getcwd)))
     (uiop:native-namestring
      (or (ignore-errors (uiop:resolve-symlinks path)) path))))
-
-(defun resolve-path (path)
-  (uiop:resolve-symlinks path))
-
-(defun resolve-directory (dir)
-  (resolve-path (uiop:ensure-directory-pathname dir)))
-
-(defun is-parent (parent child)
-  "True when CHILD resolves to a location inside PARENT. A path that
-   cannot be resolved at all counts as outside: checks fail closed."
-  (handler-case
-      (let ((p (resolve-directory parent))
-            (c (resolve-path child)))
-        (when (uiop:subpathp c p) t))
-    (error () nil)))
-
-
-;;;; Path Trees
-
-
-(defun path-relative-parts (path root)
-  "PATH split into its component strings, relative to ROOT when PATH
-   falls under it, otherwise as an absolute list of parts."
-  (let* ((rel (or (ignore-errors (uiop:enough-pathname path root)) path))
-	 (namestring (uiop:native-namestring rel)))
-    (remove "" (uiop:split-string namestring :separator "/\\")
-	    :test #'string=)))
-
-(defun add-path-to-tree (tree parts)
-  "TREE is an alist of (name . subtree), subtree NIL for files. Inserts
-   PARTS (a list of path components) into it, returning the new alist."
-  (if (null parts)
-      tree
-      (let* ((name (first parts))
-	     (rest (rest parts))
-	     (entry (assoc name tree :test #'string=)))
-	(if entry
-	    (progn
-	      (setf (cdr entry) (add-path-to-tree (cdr entry) rest))
-	      tree)
-	    (append tree (list (cons name (add-path-to-tree nil rest))))))))
-
-(defun paths-to-tree (paths root)
-  "An alist tree (see ADD-PATH-TO-TREE) built from PATHS, made relative
-   to ROOT when possible."
-  (let ((tree nil))
-    (dolist (path paths tree)
-      (setf tree (add-path-to-tree tree (path-relative-parts path root))))))
-
-(defun format-tree (tree &optional (prefix ""))
-  "TREE (see PATHS-TO-TREE) as a directory-listing string, using the
-   usual box-drawing branches."
-  (with-output-to-string (out)
-    (loop for (entry . rest) on tree
-	  for name = (car entry)
-	  for subtree = (cdr entry)
-	  for last = (null rest)
-	  do (format out "~a~a~a~%" prefix (if last "└── " "├── ") name)
-	     (when subtree
-	       (write-string
-		(format-tree subtree (concatenate 'string prefix (if last "    " "│   ")))
-		out)))))
-
-
-;;;; Chunks
-
-
-(defun offset->line (path offset)
-  "The 1-based line OFFSET falls on in PATH, or NIL if unreadable."
-  (let ((text (read-file-string-safe path)))
-    (when text
-      (1+ (count #\Newline text :end (min offset (length text)))))))
-
-(defun format-chunk-result (result)
-  "One (SCORE . CHUNK) search hit as path:line with its score, then the text."
-  (destructuring-bind (score . chunk) result
-    (let* ((path (chunk-file-path chunk))
-	   (line (offset->line path (chunk-start-offset chunk))))
-      (format nil "~a:~a (similarity ~,2f)~%~a"
-	      path
-	      (or line (format nil "char ~a" (chunk-start-offset chunk)))
-	      score
-	      (chunk-text chunk)))))
 
 
 ;;;; Index Specs
@@ -218,21 +91,6 @@
    messages: :ROLE back to role, :REASONING--CONTENT to reasoning_content."
   (with-output-to-string (s)
     (json:encode-json data s)))
-
-(defun lisp-to-verbatim-json-string (data)
-  "Key symbols emitted exactly as named, for APIs wanting literal
-   camelCase: the default encoder downcases numResults. Only safe for
-   hand-built alists, never for anything cl-json decoded."
-  (with-output-to-string (s)
-    (let ((json:*lisp-identifier-name-to-json* #'string))
-      (json:encode-json data s))))
-
-(defun lisp-to-corrected-json-string (data)
-  (substitute-subseq
-   (lisp-to-json-string data)
-   ":null"
-   ":false"
-   :test #'string=))
 
 (defun alist-p (x)
   (and (consp x) (consp (first x)) (atom (car (first x)))))
@@ -332,67 +190,3 @@
                  (write-char c out)))))
 
 (set-dispatch-macro-character #\# #\" #'raw-string-reader)
-
-
-;;;; Presets
-
-
-(declaim (ftype function set-model set-subagent-model set-loop
-                         add-anchor clear-anchors add-allowed-dir clear-allowed-dirs
-                         set-preview-limit model current-loop))
-
-(defun apply-preset-data (data)
-  "Applies DATA plist to the apprentice harness state."
-  (loop for (key val) on data by #'cddr do
-    (case key
-      (:model
-       (set-model val))
-
-      (:loop
-       (set-loop val))
-
-      (:allowed-dirs
-       (clear-allowed-dirs)
-       (dolist (d val)
-         (add-allowed-dir d)))
-
-      (:anchors
-       (clear-anchors)
-       (dolist (a val)
-         (add-anchor a)))
-
-      (:options
-       (setf *options* val))
-
-      (:subagent-model
-       (set-subagent-model val))
-
-      (:subagent-loop
-       (setf *subagent-loop* val))
-
-      (:preview-limit
-       (set-preview-limit val))))
-  (format t "~&Loaded preset (Model: ~a | Loop: ~s)~%" (model) (current-loop))
-  data)
-
-
-;;;; Environment Variables
-
-
-(defun apply-env-data (data)
-  "Sets environment variables in process from DATA alist."
-  (dolist (pair data)
-    (when (consp pair)
-      (let ((name (string (car pair)))
-            (val  (string (cdr pair))))
-        (setf (uiop:getenv name) val))))
-  (format t "~&Loaded ~a environment variable~:p.~%" (length data))
-  data)
-
-
-;;;; TUI
-
-
-(defun parse-markdown (text)
-  (let ((3bmd-code-blocks:*code-blocks* t))
-    (3bmd-grammar:parse-doc text)))

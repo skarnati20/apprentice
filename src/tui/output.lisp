@@ -1,4 +1,4 @@
-;;;; tui-output.lisp
+;;;; output.lisp
 
 (in-package :apprentice)
 
@@ -184,6 +184,10 @@
                 (t
                  (push item out))))
       (nreverse out))))
+
+(defun parse-markdown (text)
+  (let ((3bmd-code-blocks:*code-blocks* t))
+    (3bmd-grammar:parse-doc text)))
 
 (defun parse-markdown-to-spans (text)
   "Parses markdown TEXT and returns a list of lines, where each line is a list of (text attrs fg) spans."

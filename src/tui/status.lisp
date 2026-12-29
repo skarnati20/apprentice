@@ -1,4 +1,4 @@
-;;;; tui-status.lisp
+;;;; status.lisp
 
 (in-package :apprentice)
 

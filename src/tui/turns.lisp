@@ -1,4 +1,4 @@
-;;;; tui-turns.lisp
+;;;; turns.lisp
 
 (in-package :apprentice)
 

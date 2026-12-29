@@ -7,26 +7,46 @@
   :license "Apache 2"
   :depends-on (#:uiop #:cl-json #:bordeaux-threads #:croatoan
 		      #:3bmd #:3bmd-ext-code-blocks)
-  :components ((:file "package")
-	       (:file "state")
-	       (:file "prompts")
-	       (:file "file")
-	       (:file "chunk")
-	       (:file "helpers")
-	       (:file "embedding")
-	       (:file "anchor")
-	       (:file "tool")
-	       (:file "subagent")
-	       (:file "model")
-	       (:file "model-stream")
-	       (:file "loop")
-	       (:file "conversations")
-	       (:file "apprentice")
-	       (:file "tui-chat")
-	       (:file "tui")
-	       (:file "tui-output")
-	       (:file "tui-status")
-	       (:file "tui-commands")
-	       (:file "tui-help")
-	       (:file "tui-turns")
-	       (:file "tui-input")))
+  :components ((:module "src"
+		:serial t
+		:components ((:file "package")
+			     (:file "state")
+			     (:file "helpers")
+			     (:module "anchor"
+			      :serial t
+			      :components ((:file "file")
+					   (:file "chunk")
+					   (:file "embedding")
+					   (:file "anchor")))
+			     (:module "tool"
+			      :serial t
+			      :components ((:file "tool")
+					   (:file "definitions")))
+			     (:module "model"
+			      :serial t
+			      :components ((:file "model")
+					   (:file "stream")
+					   (:file "definitions")))
+			     (:module "loop"
+			      :serial t
+			      :components ((:file "prompts")
+					   (:file "loop")
+					   (:file "definitions")))
+			     (:module "subagent"
+			      :serial t
+			      :components ((:file "subagent")))
+			     (:module "harness"
+			      :serial t
+			      :components ((:file "conversations")
+					   (:file "config")
+					   (:file "chat")))
+			     (:module "tui"
+			      :serial t
+			      :components ((:file "chat")
+					   (:file "tui")
+					   (:file "output")
+					   (:file "status")
+					   (:file "commands")
+					   (:file "help")
+					   (:file "turns")
+					   (:file "input")))))))

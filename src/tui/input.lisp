@@ -1,4 +1,4 @@
-;;;; tui-input.lisp
+;;;; input.lisp
 
 (in-package :apprentice)
 

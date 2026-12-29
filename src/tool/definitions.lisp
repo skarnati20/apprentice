@@ -1,139 +1,47 @@
-;;;; tool.lisp
+;;;; definitions.lisp
 
 (in-package :apprentice)
 
-
-(defstruct tool
-  name
-  description
-  schema
-  fn
-  (checks nil))
+;; Runtime callbacks defined in loop/loop.lisp and subagent/subagent.lisp.
+(declaim (ftype function resolve-loop run-subagents))
 
 
-;;;; Tool Logic Handling
+;;;; Text & Edit Helpers
 
 
-(defun run-tool-checks (tool json-response)
-  "Ensure pre-defined tool checks for TOOL pass."
-  (let* ((checks (tool-checks tool)))
-    (loop for check in checks
-          collect
-          (funcall check json-response))))
+(defun count-subseq (needle haystack)
+  "How many non-overlapping times NEEDLE occurs in HAYSTACK. An empty
+   NEEDLE counts as zero rather than looping forever."
+  (if (zerop (length needle))
+      0
+      (loop with count = 0
+	    with start = 0
+	    for pos = (search needle haystack :start2 start)
+	    while pos
+	    do (incf count)
+	       (setf start (+ pos (length needle)))
+	    finally (return count))))
 
-(defun run-tool (tool json-response)
-  "Run a TOOL with JSON-RESPONSE as input."
-  (funcall (tool-fn tool)
-           json-response))
+(defun file-lines (string)
+  "Splits STRING into lines by new-line."
+  (let ((parts (uiop:split-string string :separator (list #\Newline))))
+    (if (and (> (length parts) 1)
+	     (string= (car (last parts)) ""))
+	(values (butlast parts) t)
+	(values parts nil))))
 
-
-;;;; Permission Directories
-
-
-(defun is-allowed-path (dirs path)
-  (and (uiop:absolute-pathname-p path)
-       (some (lambda (root) (is-parent root path)) dirs)
-       t))
-
-(defun is-allowed-new-path (dirs path)
-  "IS-ALLOWED-PATH for a file that need not exist yet. RESOLVE-PATH
-   needs something on disk, so the containing directory is checked."
-  (and (uiop:absolute-pathname-p path)
-       (is-allowed-path dirs (uiop:pathname-directory-pathname path))))
-
-
-;;;; Bash Permissions
-
-
-(defparameter *bash-whitelist*
-  '("ls" "cat" "head" "tail" "wc" "pwd" "echo" "printf" "date"
-    "which" "type" "env" "printenv" "uname" "whoami" "id"
-    "git log" "git status" "git diff" "git show" "git branch"
-    "git remote" "git stash list" "git tag"
-    "find " "grep " "rg " "ag " "fd " "sed "
-    "python " "python3 " "node " "ruby " "perl "
-    "pip show" "pip list" "npm list" "cargo metadata"
-    "df " "du " "free " "top -bn" "ps "
-    "curl -I" "curl --head"
-    ;; A trailing space marks a word boundary, so "cp " matches "cp a b"
-    ;; but not "cpufetch". rm is left off on purpose.
-    "cp " "mv " "mkdir " "touch ")
-  "Command prefixes permitted without confirmation.")
-
-(defun is-allowed-bash (command)
-  (some (lambda (x) (eq x 't))
-	(mapcar
-	 (lambda (x) (starts-with-p command x))
-	 *bash-whitelist*)))
-
-;;;; Tool Macros
-
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun param-schema-form (ptype pdesc)
-    "One parameter's schema expanded into JSON."
-    (if (consp ptype)
-	`(j "type"        ,(string-downcase (symbol-name (first ptype)))
-	    "description" ,pdesc
-	    "items"       (j "type" ,(string-downcase
-				      (symbol-name (second ptype)))))
-	`(j "type"        ,(string-downcase (symbol-name ptype))
-	    "description" ,pdesc))))
-
-(defmacro deftool (name description params &key checks fn)
-  ;; Usage:
-  ;;
-  ;;   (deftool name
-  ;;     "description"
-  ;;     ((param type "description")
-  ;;      &optional
-  ;;      (param type "description"))
-  ;;     :checks ((test "message"))
-  ;;     :fn form)
-  ;;
-  ;; NAME         Symbol. The tool's name
-  ;; DESCRIPTION  String description sent to the model.
-  ;; PARAMS       (NAME TYPE DESCRIPTION) per argument. TYPE is :string,
-  ;;              :integer or (:array :string). Those after &optional are
-  ;;              not required.
-  ;; :CHECKS      (TEST MESSAGE) pairs. When a TEST is false its MESSAGE goes
-  ;;              back to the model and :fn does not run.
-  ;; :FN          One form, run once every check passes. Its value is the
-  ;;              tool's result.
-  (let* ((name-string (string-downcase (symbol-name name)))
-         (tool-var (intern (format nil "*~:@(~a~)-TOOL*" name)))
-         (opt-pos (position '&optional params))
-         (required (subseq params 0 opt-pos))
-         (all (remove '&optional params))
-         (syms (mapcar #'first all))
-         (args (gensym "ARGS")))
-    (labels ((bind (form)
-               `(lambda (,args)
-                  (declare (ignorable ,args))
-                  (let ,(loop for sym in syms
-                              collect `(,sym (s ,args
-                                                ,(string-downcase
-                                                  (symbol-name sym)))))
-                    (declare (ignorable ,args))
-                    ,form))))
-      `(defparameter ,tool-var
-         (make-tool
-          :name ,name-string
-          :description ,description
-          :schema (j "type" "object"
-                     ;; Empty alists encode as null, but a schema needs {} and [].
-                     "properties"
-                     (or (j ,@(loop for (pname ptype pdesc) in all
-				    append (list (string-downcase (symbol-name pname))
-						 (param-schema-form ptype pdesc))))
-                         (make-hash-table))
-                     "required"
-                     (vector ,@(mapcar (lambda (p) (string-downcase
-						    (symbol-name (first p))))
-                                       required)))
-          :fn ,(bind fn)
-          :checks (list ,@(loop for (test msg) in checks
-                                collect (bind `(unless ,test ,msg)))))))))
+(defun numbered-window (lines from to)
+  "LINES from FROM to TO, inclusive and 1-based, numbered exactly as the
+   READ tool numbers them so the two can be read side by side."
+  (let* ((n  (length lines))
+	 (lo (max 1 from))
+	 (hi (min to n)))
+    (if (> lo hi)
+	""
+	(format nil "~{~a~^~%~}"
+		(loop for line in (subseq lines (1- lo) hi)
+		      for i from lo
+		      collect (format nil "~5d~a~a" i #\Tab line))))))
 
 
 ;;;; Standard Tool Definitions
@@ -227,6 +135,14 @@
 
 
 (defparameter *exa-endpoint* "https://api.exa.ai/search")
+
+(defun lisp-to-verbatim-json-string (data)
+  "Key symbols emitted exactly as named, for APIs wanting literal
+   camelCase: the default encoder downcases numResults. Only safe for
+   hand-built alists, never for anything cl-json decoded."
+  (with-output-to-string (s)
+    (let ((json:*lisp-identifier-name-to-json* #'string))
+      (json:encode-json data s))))
 
 (defun format-search-result (r)
   "One Exa result as title, url, then its highlight excerpts."
@@ -335,6 +251,49 @@
 ;;;; Anchor Tools
 
 
+(defun path-relative-parts (path root)
+  "PATH split into its component strings, relative to ROOT when PATH
+   falls under it, otherwise as an absolute list of parts."
+  (let* ((rel (or (ignore-errors (uiop:enough-pathname path root)) path))
+	 (namestring (uiop:native-namestring rel)))
+    (remove "" (uiop:split-string namestring :separator "/\\")
+	    :test #'string=)))
+
+(defun add-path-to-tree (tree parts)
+  "TREE is an alist of (name . subtree), subtree NIL for files. Inserts
+   PARTS (a list of path components) into it, returning the new alist."
+  (if (null parts)
+      tree
+      (let* ((name (first parts))
+	     (rest (rest parts))
+	     (entry (assoc name tree :test #'string=)))
+	(if entry
+	    (progn
+	      (setf (cdr entry) (add-path-to-tree (cdr entry) rest))
+	      tree)
+	    (append tree (list (cons name (add-path-to-tree nil rest))))))))
+
+(defun paths-to-tree (paths root)
+  "An alist tree (see ADD-PATH-TO-TREE) built from PATHS, made relative
+   to ROOT when possible."
+  (let ((tree nil))
+    (dolist (path paths tree)
+      (setf tree (add-path-to-tree tree (path-relative-parts path root))))))
+
+(defun format-tree (tree &optional (prefix ""))
+  "TREE (see PATHS-TO-TREE) as a directory-listing string, using the
+   usual box-drawing branches."
+  (with-output-to-string (out)
+    (loop for (entry . rest) on tree
+	  for name = (car entry)
+	  for subtree = (cdr entry)
+	  for last = (null rest)
+	  do (format out "~a~a~a~%" prefix (if last "└── " "├── ") name)
+	     (when subtree
+	       (write-string
+		(format-tree subtree (concatenate 'string prefix (if last "    " "│   ")))
+		out)))))
+
 (deftool file-tree
   "Show the directory structure of an indexed directory as a tree. Tool only works if the file-tree anchor is enabled for this directory."
   ()
@@ -429,23 +388,3 @@
 		     (numbered-window (file-lines result)
 				      (- line 3)
 				      (+ line added 2))))))))
-
-
-;;;; Tool Bundles
-
-
-(defparameter *standard-tools*
-  (list *grep-tool* *read-tool* *write-tool* *bash-tool* *eval-lisp-tool* *web-search-tool*
-	*subagent-tool*))
-
-(defparameter *little-coder-tools*
-  (list *grep-tool* *read-tool* *eval-lisp-tool* *little-coder-write-tool* *little-coder-edit-tool*
-	*little-coder-bash-tool* *web-search-tool*))
-
-(defparameter *subagent-tools*
-  (list *grep-tool* *read-tool* *write-tool* *eval-lisp-tool* *apprentice-replace-tool*
-	*bash-tool* *web-search-tool*))
-
-(defparameter *apprentice-tools*
-  (list *grep-tool* *eval-lisp-tool* *web-search-tool* *dense-vector-search-tool* *file-tree-tool*
-	*subagent-brief-tool*))

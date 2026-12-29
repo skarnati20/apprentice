@@ -1,4 +1,4 @@
-;;;; tui-chat.lisp
+;;;; chat.lisp
 
 (in-package :apprentice)
 

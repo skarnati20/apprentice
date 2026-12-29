@@ -1,4 +1,4 @@
-;;;; tui-help.lisp
+;;;; help.lisp
 
 (in-package :apprentice)
 

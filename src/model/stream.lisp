@@ -1,4 +1,4 @@
-;;;; model-stream.lisp
+;;;; stream.lisp
 ;;;;
 ;;;; Pull-based streaming transport and pure per-event SSE decoders.
 ;;;; Decouples wire decoding from callers: neither DEFMODEL nor any

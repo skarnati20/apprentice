@@ -1,4 +1,4 @@
-;;;; tui-commands.lisp
+;;;; commands.lisp
 
 (in-package :apprentice)
 
