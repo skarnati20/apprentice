@@ -276,25 +276,45 @@
                                      (format nil "Set loop to `~(~a~)`" loop-key)
                                      next-modals)))))
 
+(defun fetch-tui-chat-groups ()
+  "Return (values anchor-convos global-convos) using the existing conversation store API."
+  (let ((anchor-convos (when *anchor-dir*
+                         (list-conversations *convo-store* :from-anchor t)))
+        (global-convos (list-conversations *convo-store* :from-anchor nil)))
+    (values anchor-convos global-convos)))
+
 (defun build-chat-selector-entries ()
-  "Build (entries active-index) for saved conversations."
-  (let* ((convos (list-conversations *convo-store* :from-anchor t))
-         (cur-id (conversation-id (ensure-conversation)))
-         (entries nil)
-         (active-idx 0))
-    (loop for c in convos
-          for idx from 0 do
-            (let* ((cid (or (conversation-slim-id c) ""))
-                   (name (or (conversation-slim-name c) cid))
-                   (desc (conversation-slim-description c))
-                   (saved (format-timestamp (conversation-slim-last-saved c)))
-                   (active-p (and cur-id (equal cid cur-id)))
-                   (meta (format nil "~@[~a~]~@[ - ~a~]"
-                                 saved
-                                 (and desc (plusp (length desc)) desc))))
-              (when active-p (setf active-idx idx))
-              (push (list name (if active-p "[active]" "") meta cid) entries)))
-    (values (nreverse entries) active-idx)))
+  "Build (entries initial-index) for saved conversations grouped into Anchor and Global."
+  (multiple-value-bind (anchor-convos global-convos) (fetch-tui-chat-groups)
+    (let* ((cur (ensure-conversation))
+           (cur-id (conversation-id cur))
+           (entries nil)
+           (active-idx nil)
+           (first-item-idx nil))
+      (flet ((add-group (label items from-anchor-p)
+               (when items
+                 (push (list :section label) entries)
+                 (dolist (c items)
+                   (let* ((idx (length entries))
+                          (cid (or (conversation-slim-id c) ""))
+                          (name (or (conversation-slim-name c) cid))
+                          (desc (conversation-slim-description c))
+                          (saved (format-timestamp (conversation-slim-last-saved c)))
+                          (active-p (and cur-id (equal cid cur-id)))
+                          (meta (format nil "~@[~a~]~@[ - ~a~]"
+                                        saved
+                                        (and desc (plusp (length desc)) desc))))
+                     (unless first-item-idx (setf first-item-idx idx))
+                     (when active-p (setf active-idx idx))
+                     (push (list (format nil "  ~a" name)
+                                 (if active-p "[active]" "")
+                                 meta
+                                 (cons cid from-anchor-p))
+                           entries))))))
+        (when *anchor-dir*
+          (add-group (format nil "Anchor (~a)" *anchor-dir*) anchor-convos t))
+        (add-group "Global" global-convos nil))
+      (values (nreverse entries) (or active-idx first-item-idx 0)))))
 
 (defun create-chats-modal (scr &optional modals)
   (declare (ignore modals))
@@ -306,16 +326,17 @@
                        :entries entries
                        :initial-selected active-idx
                        :compact t
-                       :on-select (lambda (cid next-modals)
-                                    (clear-live-token-history)
-                                    (let ((msg (handler-case
-                                                   (with-output-to-string (*standard-output*)
-                                                     (load-chat cid))
-                                                 (error (e)
-                                                   (format nil "Error loading chat: ~a" e)))))
-                                      (when (plusp (length msg))
-                                        (add-modal-output (string-trim '(#\Newline #\Space) msg)
-                                                          next-modals)))))))
+                       :on-select (lambda (choice next-modals)
+                                    (destructuring-bind (cid . from-anchor-p) choice
+                                      (clear-live-token-history)
+                                      (let ((msg (handler-case
+                                                     (with-output-to-string (*standard-output*)
+                                                       (load-chat cid :from-anchor from-anchor-p))
+                                                   (error (e)
+                                                     (format nil "Error loading chat: ~a" e)))))
+                                        (when (plusp (length msg))
+                                          (add-modal-output (string-trim '(#\Newline #\Space) msg)
+                                                            next-modals))))))))
 
 
 ;;;; Default TUI Commands
@@ -409,7 +430,8 @@
                         (id
                          (clear-live-token-history)
                          (load-chat id))
-                        ((null (list-conversations *convo-store* :from-anchor t))
+                        ((multiple-value-bind (a g) (fetch-tui-chat-groups)
+                           (and (null a) (null g)))
                          "No saved conversations found.")
                         (t
                          (throw 'modal-action (list :push-modal #'create-chats-modal)))))
@@ -418,19 +440,57 @@
 
   ;; Conversation actions
   (register-command "save-chat"
-                    (lambda (modals &optional name &rest rest)
+                    (lambda (modals &optional arg1 arg2 &rest rest)
                       (declare (ignore modals rest))
-                      (if name (save-chat name) (save-chat)))
-                    :args "[name]"
-                    :help "Save the current conversation")
+                      (let* ((convo (ensure-conversation))
+                             (arg1-kw (and arg1
+                                           (member (string-downcase (string-left-trim ":" arg1))
+                                                   '("anchor" "global") :test #'string=)
+                                           (parse-keyword-arg arg1)))
+                             (name (cond
+                                     (arg2 arg1)
+                                     ((and arg1-kw (conversation-name convo)) nil)
+                                     (t arg1)))
+                             (level (cond
+                                      (arg2 (parse-keyword-arg arg2))
+                                      ((and arg1-kw (conversation-name convo)) arg1-kw)
+                                      (t nil)))
+                             (from-anchor (case level
+                                            (:global nil)
+                                            (:anchor
+                                             (unless *anchor-dir*
+                                               (error "No anchor dir set. Use /set-anchor-dir <dir> or /save-chat <name> global"))
+                                             t)
+                                            ((nil) (if *anchor-dir* t nil))
+                                            (otherwise
+                                             (error "Unknown scope ~s. Use anchor or global." (or arg2 arg1))))))
+                        (when level
+                          (setf (conversation-save-path convo) nil))
+                        (let ((new-id (when (and name
+                                                 (not (equal name (conversation-name convo))))
+                                        (string-downcase (substitute #\- #\Space name)))))
+                          (save-chat name :id new-id :from-anchor from-anchor)
+                          (format t "Scope: ~a~%" (if from-anchor "anchor" "global"))
+                          nil)))
+                    :args "[name] [anchor|global]"
+                    :help "Save current conversation to anchor or global store")
 
   (register-command "delete-chat"
-                    (lambda (modals &optional id &rest rest)
+                    (lambda (modals &optional id level &rest rest)
                       (declare (ignore modals rest))
-                      (unless id (error "Usage: /delete-chat <id>"))
-                      (delete-chat id))
-                    :args "<id>"
-                    :help "Delete a saved conversation by id")
+                      (unless id (error "Usage: /delete-chat <id> [anchor|global]"))
+                      (let* ((lvl (when level (parse-keyword-arg level)))
+                             (from-anchor (case lvl
+                                            (:global nil)
+                                            (:anchor t)
+                                            ((nil) t)
+                                            (otherwise
+                                             (error "Unknown scope ~s. Use anchor or global." level)))))
+                        (if (delete-chat id :from-anchor from-anchor)
+                            (format nil "Deleted conversation `~a`." id)
+                            (format nil "Conversation not found: ~a" id))))
+                    :args "<id> [anchor|global]"
+                    :help "Delete a saved conversation by id (anchor or global)")
 
   (register-command "show-turns"
                     (lambda (modals &rest specs)
