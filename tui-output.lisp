@@ -3,12 +3,78 @@
 (in-package :apprentice)
 
 
-;;;; Output Modal
+;;;; System Clipboard Helpers
+
+
+(defun copy-to-system-clipboard (text)
+  "Copy TEXT to the system clipboard (pbcopy on macOS, wl-copy/xclip/xsel on Linux).
+   Returns T on success, NIL on failure."
+  (when (stringp text)
+    (let ((candidates
+            #+darwin '(("pbcopy"))
+            #-darwin '(("wl-copy")
+                       ("xclip" "-selection" "clipboard")
+                       ("xsel" "--clipboard" "--input"))))
+      (dolist (cmd candidates nil)
+        (handler-case
+            (multiple-value-bind (out err code)
+                (uiop:run-program cmd
+                                  :input (make-string-input-stream text)
+                                  :output :string
+                                  :error-output :string
+                                  :ignore-error-status t)
+              (declare (ignore out err))
+              (when (eql code 0)
+                (return t)))
+          (error () nil))))))
+
+(defun paste-from-system-clipboard ()
+  "Read text from the system clipboard (pbpaste on macOS, wl-paste/xclip/xsel on Linux).
+   Returns a string (with CR/CRLF normalized to LF) or NIL on failure."
+  (let ((candidates
+          #+darwin '(("pbpaste"))
+          #-darwin '(("wl-paste" "--no-newline")
+                     ("xclip" "-selection" "clipboard" "-o")
+                     ("xsel" "--clipboard" "--output"))))
+    (dolist (cmd candidates nil)
+      (handler-case
+          (multiple-value-bind (out err code)
+              (uiop:run-program cmd
+                                :output :string
+                                :error-output :string
+                                :ignore-error-status t)
+            (declare (ignore err))
+            (when (and (eql code 0) (stringp out))
+              (let ((norm (with-output-to-string (s)
+                            (let ((prev-cr nil))
+                              (loop for ch across out do
+                                (cond
+                                  ((char= ch #\Return)
+                                   (write-char #\Newline s)
+                                   (setf prev-cr t))
+                                  ((char= ch #\Newline)
+                                   (unless prev-cr (write-char #\Newline s))
+                                   (setf prev-cr nil))
+                                  (t
+                                   (write-char ch s)
+                                   (setf prev-cr nil))))))))
+                (return norm))))
+        (error () nil)))))
+
+
+;;;; Output Modal & Text Buffer State
 
 
 (defstruct output-state
   (lines nil)
   (scroll-offset 0)
+  (view-top 0)
+  (cursor-row 0)
+  (cursor-col 0)
+  (follow-p t)
+  (mark-row nil)
+  (mark-col nil)
+  (copy-notice nil)
   (last-stream-render 0))
 
 (defparameter *thinking-line*
@@ -95,9 +161,7 @@
                 ((and (consp item) (eq (car item) :tool-call))
                  (destructuring-bind (tag name args result) item
                    (declare (ignore tag))
-                   ;; Always emit header line
                    (push (list :tool-call-header name args) out)
-                   ;; If this call is one of the last two, expose up to 20 lines of output
                    (when (member idx expanded-indices)
                      (when (and result (stringp result))
                        (let* ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) result)))
@@ -237,77 +301,200 @@
           (mapcar (lambda (l) (list (list l nil nil)))
                   (uiop:split-string (string text) :separator '(#\Newline))))))))
 
-(defun render-styled-line (win line y start-x max-w)
-  "Renders a line (string, tagged line, or list of (text attrs fg) spans) at row Y starting at START-X up to MAX-W."
+
+;;;; Display Line Normalization, Selection & Rendering
+
+
+(defun display-line->spans (line)
+  "Normalize any expanded output LINE into a list of (text attrs fg) spans."
+  (cond
+    ((null line) nil)
+    ((thinking-line-p line) (second line))
+    ((queued-line-p line)
+     (list (list (format nil "> ~a" (second line)) '(:dim) :white)))
+    ((and (consp line) (eq (car line) :tool-call-header))
+     (destructuring-bind (tag name args) line
+       (declare (ignore tag))
+       (let* ((raw-args (let ((*print-pretty* nil))
+                          (if (stringp args) args (format nil "~s" args))))
+              (args-str (one-line raw-args)))
+         (list (list "→ " '(:bold) :cyan)
+               (list (format nil "~a " name) '(:bold) :yellow)
+               (list args-str '(:dim) :white)))))
+    ((and (consp line) (eq (car line) :tool-call-output))
+     (destructuring-bind (tag text) line
+       (declare (ignore tag))
+       (let* ((raw-text (if (stringp text) text (format nil "~a" text)))
+              (clean-text (one-line raw-text)))
+         (list (list "  │ " '(:dim) :cyan)
+               (list clean-text '(:dim) :white)))))
+    ((tool-call-line-p line)
+     (destructuring-bind (tag name args result) line
+       (declare (ignore tag result))
+       (display-line->spans (list :tool-call-header name args))))
+    ((stringp line)
+     (list (list line nil nil)))
+    ((listp line) line)
+    (t (list (list (format nil "~a" line) nil nil)))))
+
+(defun display-line->plain-text (line)
+  "Return the exact plain text string corresponding to expanded display LINE."
+  (with-output-to-string (out)
+    (dolist (span (display-line->spans line))
+      (when (and (consp span) (stringp (first span)))
+        (write-string (first span) out)))))
+
+(defun normalize-selection-bounds (r1 c1 r2 c2)
+  "Order (R1, C1) and (R2, C2) into (values start-row start-col end-row end-col)."
+  (if (or (< r1 r2) (and (= r1 r2) (<= c1 c2)))
+      (values r1 c1 r2 c2)
+      (values r2 c2 r1 c1)))
+
+(defun line-selection-range (row line-len sr sc er ec)
+  "Return (values start end) half-open character bounds selected on ROW, or (values nil nil).
+   Shared by both visual highlighting and clipboard extraction so selection is exact WYSIWYG."
+  (cond
+    ((or (< row sr) (> row er))
+     (values nil nil))
+    ((and (= sr er) (= sc ec))
+     (values 0 line-len))
+    ((and (< sr er) (zerop sc) (zerop ec))
+     (values 0 line-len))
+    ((= sr er)
+     (values (min sc line-len) (min (1+ ec) line-len)))
+    ((= row sr)
+     (values (min sc line-len) line-len))
+    ((= row er)
+     (values 0 (min (1+ ec) line-len)))
+    (t
+     (values 0 line-len))))
+
+(defun extract-selected-text (display-lines sr sc er ec)
+  "Extract the selected text across DISPLAY-LINES between normalized (SR, SC) and (ER, EC)."
+  (with-output-to-string (out)
+    (loop for row from sr to er
+          for first-p = t then nil
+          for line = (nth row display-lines)
+          for plain = (display-line->plain-text line)
+          do (unless first-p (write-char #\Newline out))
+             (multiple-value-bind (s e)
+                 (line-selection-range row (length plain) sr sc er ec)
+               (when (and s e (< s e))
+                 (write-string (subseq plain s e) out))))))
+
+(defun render-styled-line (win line y start-x max-w &optional sel-start sel-end)
+  "Render LINE at row Y starting at START-X up to MAX-W, highlighting [SEL-START, SEL-END) in reverse video."
   (when (plusp max-w)
+    (let* ((spans (display-line->spans line))
+           (col 0)
+           (has-sel (and sel-start sel-end)))
+      (if (and (null spans) has-sel)
+          ;; Show a visible highlight cell on selected blank lines
+          (crt:add-string win " " :y y :x start-x :attributes '(:reverse) :fgcolor :cyan)
+          (dolist (span spans)
+            (when (< col max-w)
+              (destructuring-bind (str attrs fg) span
+                (let* ((avail (- max-w col))
+                       (chunk (if (> (length str) avail) (subseq str 0 avail) str))
+                       (clen (length chunk)))
+                  (when (plusp clen)
+                    (if (not has-sel)
+                        (crt:add-string win chunk
+                                        :y y :x (+ start-x col)
+                                        :attributes attrs
+                                        :fgcolor fg)
+                        (let* ((c-start col)
+                               (c-end (+ col clen))
+                               (s (max c-start sel-start))
+                               (e (min c-end sel-end)))
+                          (if (< s e)
+                              (progn
+                                ;; Before selection
+                                (when (< c-start s)
+                                  (crt:add-string win (subseq chunk 0 (- s c-start))
+                                                  :y y :x (+ start-x c-start)
+                                                  :attributes attrs
+                                                  :fgcolor fg))
+                                ;; Selected region
+                                (crt:add-string win (subseq chunk (- s c-start) (- e c-start))
+                                                :y y :x (+ start-x s)
+                                                :attributes (adjoin :reverse attrs)
+                                                :fgcolor (or fg :cyan))
+                                ;; After selection
+                                (when (< e c-end)
+                                  (crt:add-string win (subseq chunk (- e c-start))
+                                                  :y y :x (+ start-x e)
+                                                  :attributes attrs
+                                                  :fgcolor fg)))
+                              (crt:add-string win chunk
+                                              :y y :x (+ start-x c-start)
+                                              :attributes attrs
+                                              :fgcolor fg))))
+                    (incf col clen))))))))))
+
+(defun output-title-string (state n active-p)
+  "Build the top-border title indicator for the Output modal."
+  (cond
+    ((output-state-copy-notice state)
+     (format nil " Output [~a] " (output-state-copy-notice state)))
+    ((and active-p (output-state-mark-row state) (plusp n))
+     (multiple-value-bind (sr sc er ec)
+         (normalize-selection-bounds (output-state-mark-row state)
+                                     (or (output-state-mark-col state) 0)
+                                     (output-state-cursor-row state)
+                                     (output-state-cursor-col state))
+       (declare (ignore sc ec))
+       (format nil " Output [COPY Ln ~d-~d | Enter: copy, Esc: cancel] "
+               (1+ sr) (1+ er))))
+    ((and active-p (plusp n))
+     (format nil " Output [Ln ~d/~d, Col ~d | Space: copy] "
+             (1+ (output-state-cursor-row state))
+             n
+             (1+ (output-state-cursor-col state))))
+    (t " Output ")))
+
+(defun draw-output-scrollbar (win inner-h w view-top n)
+  "Draw a subtle scrollbar thumb on the right border when content exceeds the viewport."
+  (when (and (> n inner-h) (plusp inner-h) (>= w 2))
+    (let* ((max-top (max 1 (- n inner-h)))
+           (thumb-h (max 1 (round (* inner-h (/ (float inner-h) n)))))
+           (track (max 0 (- inner-h thumb-h)))
+           (thumb-y (+ 1 (round (* track (/ (float view-top) max-top))))))
+      (loop for y from thumb-y below (min (1+ inner-h) (+ thumb-y thumb-h)) do
+        (crt:add-string win "█" :y y :x (1- w) :fgcolor :cyan)))))
+
+(defun clamp-output-cursor-and-view (state lines inner-h)
+  "Clamp cursor-row, cursor-col, and view-top against LINES and viewport height INNER-H."
+  (let* ((n (length lines))
+         (max-row (max 0 (1- n)))
+         (max-top (max 0 (- n inner-h))))
     (cond
-      ((null line) nil)
-      ((thinking-line-p line)
-       ;; Render the thinking spans
-       (render-styled-line win (second line) y start-x max-w))
-      ((queued-line-p line)
-       ;; Render the queued prompt in dim grey directly from the prompt string
-       (let* ((prompt (format nil "> ~a" (second line)))
-              (truncated (if (> (length prompt) max-w) (subseq prompt 0 max-w) prompt)))
-         (crt:add-string win truncated :y y :x start-x :attributes '(:dim) :fgcolor :white)))
-      ((and (consp line) (eq (car line) :tool-call-header))
-       ;; Render a tool call header: "→ name args" on a single strictly-bounded row
-       (destructuring-bind (tag name args) line
-         (declare (ignore tag))
-         (let* ((prefix "→ ")
-                (disp-prefix (if (> (length prefix) max-w) (subseq prefix 0 max-w) prefix))
-                (name-str (format nil "~a " name))
-                (raw-args (let ((*print-pretty* nil))
-                            (if (stringp args) args (format nil "~s" args))))
-                (args-str (one-line raw-args))
-                (x start-x))
-           (crt:add-string win disp-prefix :y y :x x :attributes '(:bold) :fgcolor :cyan)
-           (incf x (length disp-prefix))
-           (when (< x (+ start-x max-w))
-             (let ((avail (- (+ start-x max-w) x)))
-               (crt:add-string win (if (> (length name-str) avail) (subseq name-str 0 avail) name-str)
-                               :y y :x x :attributes '(:bold) :fgcolor :yellow)
-               (incf x (min (length name-str) avail))))
-           (when (< x (+ start-x max-w))
-             (let ((avail (- (+ start-x max-w) x)))
-               (crt:add-string win (if (> (length args-str) avail) (subseq args-str 0 avail) args-str)
-                               :y y :x x :attributes '(:dim) :fgcolor :white))))))
-      ((and (consp line) (eq (car line) :tool-call-output))
-       ;; Render an expanded tool call output line: "  │ line"
-       (destructuring-bind (tag text) line
-         (declare (ignore tag))
-         (let* ((prefix "  │ ")
-                (disp-prefix (if (> (length prefix) max-w) (subseq prefix 0 max-w) prefix))
-                (raw-text (if (stringp text) text (format nil "~a" text)))
-                (clean-text (one-line raw-text))
-                (avail (max 0 (- max-w (length disp-prefix))))
-                (truncated (if (> (length clean-text) avail) (subseq clean-text 0 avail) clean-text)))
-           (crt:add-string win disp-prefix :y y :x start-x :attributes '(:dim) :fgcolor :cyan)
-           (when (plusp (length truncated))
-             (crt:add-string win truncated :y y :x (+ start-x (length disp-prefix))
-                             :attributes '(:dim) :fgcolor :white)))))
-      ((tool-call-line-p line)
-       ;; Fallback for unexpanded tool call: render header
-       (destructuring-bind (tag name args result) line
-         (declare (ignore tag result))
-         (render-styled-line win (list :tool-call-header name args) y start-x max-w)))
-      ((stringp line)
-       (let ((truncated (if (> (length line) max-w) (subseq line 0 max-w) line)))
-         (crt:add-string win truncated :y y :x start-x)))
-      ((listp line)
-       (let ((cur-x start-x)
-             (limit (+ start-x max-w)))
-         (dolist (span line)
-           (when (< cur-x limit)
-             (destructuring-bind (str attrs fg) span
-               (let* ((avail (- limit cur-x))
-                      (chunk (if (> (length str) avail) (subseq str 0 avail) str)))
-                 (when (plusp (length chunk))
-                   (crt:add-string win chunk
-                                   :y y :x cur-x
-                                   :attributes attrs
-                                   :fgcolor fg)
-                   (incf cur-x (length chunk))))))))))))
+      ((zerop n)
+       (setf (output-state-cursor-row state) 0
+             (output-state-cursor-col state) 0
+             (output-state-view-top state) 0
+             (output-state-scroll-offset state) 0))
+      ((and (output-state-follow-p state) (null (output-state-mark-row state)))
+       (setf (output-state-cursor-row state) max-row
+             (output-state-view-top state) max-top
+             (output-state-scroll-offset state) 0)
+       (let ((line-len (length (display-line->plain-text (nth max-row lines)))))
+         (setf (output-state-cursor-col state)
+               (min (max 0 (output-state-cursor-col state)) line-len))))
+      (t
+       (let* ((row (min (max 0 (output-state-cursor-row state)) max-row))
+              (line-len (length (display-line->plain-text (nth row lines))))
+              (col (min (max 0 (output-state-cursor-col state)) line-len))
+              (top (min (max 0 (output-state-view-top state)) max-top)))
+         (when (< row top)
+           (setf top row))
+         (when (>= row (+ top inner-h))
+           (setf top (1+ (- row inner-h))))
+         (setf top (min (max 0 top) max-top))
+         (setf (output-state-cursor-row state) row
+               (output-state-cursor-col state) col
+               (output-state-view-top state) top
+               (output-state-scroll-offset state) (- max-top top)))))))
 
 (defun render-output-window (win state active-p)
   (when win
@@ -318,26 +505,48 @@
              (inner-h (max 0 (- h 2)))
              (inner-w (max 0 (- w 4)))
              (color-pair (if active-p '(:cyan :black) '(:white :black)))
-             (border-attr (if active-p '(:bold) '(:dim))))
-        ;; Render content inside outline (with last two tool calls expanded up to 20 lines)
+             (border-attr (if active-p '(:bold) '(:dim)))
+             (lines (expand-tool-calls (output-state-lines state)))
+             (n (length lines)))
         (when (and (plusp inner-h) (plusp inner-w))
-          (let* ((raw-lines (output-state-lines state))
-                 (lines (expand-tool-calls raw-lines))
-                 (n (length lines))
-                 (max-offset (max 0 (- n inner-h)))
-                 (offset (min (max 0 (output-state-scroll-offset state)) max-offset))
-                 (start-idx (if (<= n inner-h) 0 (max 0 (min (1- n) (- n inner-h offset)))))
+          (clamp-output-cursor-and-view state lines inner-h)
+          (let* ((start-idx (output-state-view-top state))
                  (end-idx (min n (+ start-idx inner-h)))
-                 (visible (if (and lines (<= 0 start-idx end-idx n))
-                              (subseq lines start-idx end-idx)
-                              nil)))
-            (setf (output-state-scroll-offset state) offset)
-            (loop for line in visible
-                  for y from 1 to inner-h do
-                    (render-styled-line win line y 2 inner-w))))
-        ;; Draw colored outline after content so borders/corners are always intact
-        (draw-box-outline win " Output " color-pair border-attr)
+                 (has-mark (and active-p (output-state-mark-row state) (plusp n))))
+            (multiple-value-bind (sr sc er ec)
+                (if has-mark
+                    (normalize-selection-bounds (output-state-mark-row state)
+                                                (or (output-state-mark-col state) 0)
+                                                (output-state-cursor-row state)
+                                                (output-state-cursor-col state))
+                    (values nil nil nil nil))
+              (loop for row from start-idx below end-idx
+                    for y from 1 do
+                      (let* ((line (nth row lines))
+                             (plain-len (length (display-line->plain-text line))))
+                        (when (and active-p (= row (output-state-cursor-row state)))
+                          (crt:add-string win ">" :y y :x 1 :attributes '(:bold) :fgcolor :cyan))
+                        (if has-mark
+                            (multiple-value-bind (sel-s sel-e)
+                                (line-selection-range row plain-len sr sc er ec)
+                              (render-styled-line win line y 2 inner-w sel-s sel-e))
+                            (render-styled-line win line y 2 inner-w)))))))
+        ;; Draw colored outline + mode/position title + scrollbar after content
+        (draw-box-outline win (output-title-string state n active-p) color-pair border-attr)
+        (draw-output-scrollbar win inner-h w (output-state-view-top state) n)
+        ;; Leave terminal cursor on active buffer position when Output is focused
+        (when (and active-p (plusp inner-h) (plusp inner-w))
+          (let* ((cur-y (if (plusp n)
+                            (+ 1 (- (output-state-cursor-row state) (output-state-view-top state)))
+                            1))
+                 (cur-x (+ 2 (min (output-state-cursor-col state) (max 0 (1- inner-w))))))
+            (when (<= 1 cur-y inner-h)
+              (crt:move win cur-y cur-x))))
         (crt:refresh win)))))
+
+
+;;;; Output Buffer Mutations
+
 
 (defun add-modal-prompt (prompt modals)
   "Adds PROMPT to the output modal. If already thinking/streaming, adds as queued line.
@@ -356,7 +565,9 @@
                         (append (output-state-lines state) (list new-line)))
                   (setf (output-state-lines state)
                         (append (output-state-lines state) (list new-line (copy-tree *thinking-line*)))))
-              (setf (output-state-scroll-offset state) 0))))
+              (unless (output-state-mark-row state)
+                (setf (output-state-follow-p state) t
+                      (output-state-scroll-offset state) 0)))))
         (let ((win (modal-window out-modal))
               (active-p (eq out-modal (current-modal modals))))
           (when win
@@ -405,7 +616,6 @@
                             (>= elapsed-ms *stream-render-interval-ms*))
                     (setf (output-state-last-stream-render state) now
                           should-render t)))))
-            ;; Parse markdown outside *output-lock* so UI input/resizing stays responsive
             (when (and should-render text-to-parse)
               (let ((parsed (parse-markdown-to-spans text-to-parse)))
                 (bt:with-lock-held (*output-lock*)
@@ -450,7 +660,9 @@
             (unless inserted
               (push tool-line new-lines))
             (setf (output-state-lines state) (nreverse new-lines))
-            (setf (output-state-scroll-offset state) 0)))
+            (unless (output-state-mark-row state)
+              (setf (output-state-follow-p state) t
+                    (output-state-scroll-offset state) 0))))
         (let ((win (modal-window out-modal))
               (active-p (eq out-modal (current-modal modals))))
           (when win
@@ -469,7 +681,9 @@
           (bt:with-lock-held (*output-lock*)
             (setf (output-state-lines state)
                   (commit-reply-to-lines (output-state-lines state) reply-lines))
-            (setf (output-state-scroll-offset state) 0)))
+            (unless (output-state-mark-row state)
+              (setf (output-state-follow-p state) t
+                    (output-state-scroll-offset state) 0))))
         (let ((win (modal-window out-modal))
               (active-p (eq out-modal (current-modal modals))))
           (when win
@@ -487,7 +701,9 @@
           (bt:with-lock-held (*output-lock*)
             (setf (output-state-lines state)
                   (append (output-state-lines state) new-lines))
-            (setf (output-state-scroll-offset state) 0)))
+            (unless (output-state-mark-row state)
+              (setf (output-state-follow-p state) t
+                    (output-state-scroll-offset state) 0))))
         (let ((win (modal-window out-modal))
               (active-p (eq out-modal (current-modal modals))))
           (when win
@@ -501,66 +717,215 @@
             (active-p (eq out-modal (current-modal modals))))
         (when state
           (bt:with-lock-held (*output-lock*)
-            (setf (output-state-lines state) nil)
-            (setf (output-state-scroll-offset state) 0)))
+            (setf (output-state-lines state) nil
+                  (output-state-scroll-offset state) 0
+                  (output-state-view-top state) 0
+                  (output-state-cursor-row state) 0
+                  (output-state-cursor-col state) 0
+                  (output-state-follow-p state) t
+                  (output-state-mark-row state) nil
+                  (output-state-mark-col state) nil
+                  (output-state-copy-notice state) nil)))
         (when win
           (render-output-window win state active-p))))))
 
-(defun scroll-output-up (modal modals &optional (n 1))
+
+;;;; Output Buffer Navigation & Copy Mode
+
+
+(defun output-move-vertical (modal modals delta)
+  "Move the buffer cursor vertically by DELTA lines, scrolling the viewport as needed."
   (let* ((state (modal-data modal))
          (win (modal-window modal))
          (active-p (eq modal (current-modal modals))))
-    (when (and state win)
+    (when state
       (bt:with-lock-held (*output-lock*)
-        (incf (output-state-scroll-offset state) n))
-      (render-output-window win state active-p))))
+        (let* ((lines (expand-tool-calls (output-state-lines state)))
+               (n (length lines))
+               (max-row (max 0 (1- n)))
+               (inner-h (if win (max 1 (- (crt:height win) 2)) 20)))
+          (setf (output-state-copy-notice state) nil)
+          (when (plusp n)
+            (when (output-state-follow-p state)
+              (setf (output-state-cursor-row state) max-row
+                    (output-state-view-top state) (max 0 (- n inner-h))))
+            (let ((next-row (min max-row (max 0 (+ (output-state-cursor-row state) delta)))))
+              (setf (output-state-cursor-row state) next-row
+                    (output-state-follow-p state) (and (= next-row max-row)
+                                                       (null (output-state-mark-row state))))))))
+      (when win
+        (render-output-window win state active-p)))))
+
+(defun output-move-horizontal (modal modals delta)
+  "Move the buffer cursor horizontally by DELTA columns within the current line."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal))
+         (active-p (eq modal (current-modal modals))))
+    (when state
+      (bt:with-lock-held (*output-lock*)
+        (let* ((lines (expand-tool-calls (output-state-lines state)))
+               (n (length lines)))
+          (setf (output-state-copy-notice state) nil)
+          (when (plusp n)
+            (let* ((row (min (max 0 (output-state-cursor-row state)) (1- n)))
+                   (line-len (length (display-line->plain-text (nth row lines))))
+                   (next-col (min line-len (max 0 (+ (output-state-cursor-col state) delta)))))
+              (setf (output-state-cursor-row state) row
+                    (output-state-cursor-col state) next-col)))))
+      (when win
+        (render-output-window win state active-p)))))
+
+(defun output-toggle-mark (modal modals)
+  "Start copy selection at the current cursor position, or cancel if already active (C-Space)."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal))
+         (active-p (eq modal (current-modal modals))))
+    (when state
+      (bt:with-lock-held (*output-lock*)
+        (let* ((lines (expand-tool-calls (output-state-lines state)))
+               (n (length lines)))
+          (setf (output-state-copy-notice state) nil)
+          (cond
+            ((zerop n) nil)
+            ((output-state-mark-row state)
+             (setf (output-state-mark-row state) nil
+                   (output-state-mark-col state) nil))
+            (t
+             (let ((row (min (max 0 (output-state-cursor-row state)) (1- n))))
+               (setf (output-state-follow-p state) nil
+                     (output-state-cursor-row state) row
+                     (output-state-mark-row state) row
+                     (output-state-mark-col state) (output-state-cursor-col state)))))))
+      (when win
+        (render-output-window win state active-p)))))
+
+(defun output-cancel-mark (modal modals)
+  "Cancel any active copy selection."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal))
+         (active-p (eq modal (current-modal modals))))
+    (when state
+      (bt:with-lock-held (*output-lock*)
+        (setf (output-state-mark-row state) nil
+              (output-state-mark-col state) nil
+              (output-state-copy-notice state) nil))
+      (when win
+        (render-output-window win state active-p)))))
+
+(defun output-copy-selection (modal modals)
+  "Copy the active selection (or current line if no mark is set) to the system clipboard (C-Enter)."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal))
+         (active-p (eq modal (current-modal modals)))
+         (text nil)
+         (line-count 0))
+    (when state
+      (bt:with-lock-held (*output-lock*)
+        (let* ((lines (expand-tool-calls (output-state-lines state)))
+               (n (length lines)))
+          (when (plusp n)
+            (let* ((r2 (min (max 0 (output-state-cursor-row state)) (1- n)))
+                   (c2 (output-state-cursor-col state))
+                   (r1 (or (output-state-mark-row state) r2))
+                   (c1 (if (output-state-mark-row state)
+                           (or (output-state-mark-col state) 0)
+                           c2)))
+              (multiple-value-bind (sr sc er ec) (normalize-selection-bounds r1 c1 r2 c2)
+                (setf text (extract-selected-text lines sr sc er ec)
+                      line-count (1+ (- er sr))
+                      (output-state-mark-row state) nil
+                      (output-state-mark-col state) nil))))))
+      (when text
+        (let ((ok (copy-to-system-clipboard text)))
+          (bt:with-lock-held (*output-lock*)
+            (setf (output-state-copy-notice state)
+                  (if ok
+                      (format nil "Copied ~d line~:p (~d chars)" line-count (length text))
+                      "Clipboard copy failed")))))
+      (when win
+        (render-output-window win state active-p)))))
+
+(defun scroll-output-up (modal modals &optional (n 1))
+  (output-move-vertical modal modals (- n)))
 
 (defun scroll-output-down (modal modals &optional (n 1))
-  (let* ((state (modal-data modal))
-         (win (modal-window modal))
-         (active-p (eq modal (current-modal modals))))
-    (when (and state win)
-      (bt:with-lock-held (*output-lock*)
-        (decf (output-state-scroll-offset state) n)
-        (when (< (output-state-scroll-offset state) 0)
-          (setf (output-state-scroll-offset state) 0)))
-      (render-output-window win state active-p))))
+  (output-move-vertical modal modals n))
 
 (defun set-output-bindings (modal)
   (add-modal-binding modal :up
                      (lambda (m modals &rest args)
                        (declare (ignore args))
-                       (scroll-output-up m modals 1))
-                     "Scroll output up one line")
+                       (output-move-vertical m modals -1))
+                     "Move cursor up one line")
   (add-modal-binding modal :down
                      (lambda (m modals &rest args)
                        (declare (ignore args))
-                       (scroll-output-down m modals 1))
-                     "Scroll output down one line")
+                       (output-move-vertical m modals 1))
+                     "Move cursor down one line")
+  (add-modal-binding modal :left
+                     (lambda (m modals &rest args)
+                       (declare (ignore args))
+                       (output-move-horizontal m modals -1))
+                     "Move cursor left one char")
+  (add-modal-binding modal :right
+                     (lambda (m modals &rest args)
+                       (declare (ignore args))
+                       (output-move-horizontal m modals 1))
+                     "Move cursor right one char")
   (add-modal-binding modal #\k
                      (lambda (m modals &rest args)
                        (declare (ignore args))
-                       (scroll-output-up m modals 1))
-                     "Scroll output up one line")
+                       (output-move-vertical m modals -1))
+                     "Move cursor up one line")
   (add-modal-binding modal #\j
                      (lambda (m modals &rest args)
                        (declare (ignore args))
-                       (scroll-output-down m modals 1))
-                     "Scroll output down one line")
+                       (output-move-vertical m modals 1))
+                     "Move cursor down one line")
+  (add-modal-binding modal #\h
+                     (lambda (m modals &rest args)
+                       (declare (ignore args))
+                       (output-move-horizontal m modals -1))
+                     "Move cursor left one char")
+  (add-modal-binding modal #\l
+                     (lambda (m modals &rest args)
+                       (declare (ignore args))
+                       (output-move-horizontal m modals 1))
+                     "Move cursor right one char")
   (add-modal-binding modal :page-up
                      (lambda (m modals &rest args)
                        (declare (ignore args))
                        (let* ((win (modal-window m))
                               (step (if win (max 1 (- (crt:height win) 2)) 10)))
-                         (scroll-output-up m modals step)))
+                         (output-move-vertical m modals (- step))))
                      "Scroll output up one page")
   (add-modal-binding modal :page-down
                      (lambda (m modals &rest args)
                        (declare (ignore args))
                        (let* ((win (modal-window m))
                               (step (if win (max 1 (- (crt:height win) 2)) 10)))
-                         (scroll-output-down m modals step)))
+                         (output-move-vertical m modals step)))
                      "Scroll output down one page")
+  (add-modal-binding modal #\Space
+                     (lambda (m modals &rest args)
+                       (declare (ignore args))
+                       (output-toggle-mark m modals))
+                     "Start or cancel copy selection")
+  (add-modal-binding modal #\newline
+                     (lambda (m modals &rest args)
+                       (declare (ignore args))
+                       (output-copy-selection m modals))
+                     "Copy selection (or line) to system clipboard")
+  (add-modal-binding modal #\return
+                     (lambda (m modals &rest args)
+                       (declare (ignore args))
+                       (output-copy-selection m modals))
+                     "Copy selection (or line) to system clipboard")
+  (add-modal-binding modal :escape
+                     (lambda (m modals &rest args)
+                       (declare (ignore args))
+                       (output-cancel-mark m modals))
+                     "Cancel copy selection")
   (add-modal-binding modal (list (code-char 24) #\o)
                      (lambda (&rest args)
                        (declare (ignore args))

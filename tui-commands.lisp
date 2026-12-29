@@ -132,14 +132,15 @@
          ((or (char= key #\Newline) (char= key #\Return)) "Enter")
          ((or (char= key #\Backspace) (char= key #\Rubout)) "Backspace")
          ((char= key #\Tab) "Tab")
+         ((char= key #\Space) "Space")
          ((= code 27) "Esc")
          ((<= 1 code 26)
           (format nil "C-~a" (code-char (+ (char-code #\a) (1- code)))))
          (t (string key)))))
     ((keywordp key)
-     (if (eq key :escape)
-         "Esc"
-         (string-capitalize (symbol-name key))))
+     (cond
+       ((eq key :escape) "Esc")
+       (t (string-capitalize (symbol-name key)))))
     (t (format nil "~a" key))))
 
 (defun format-key-spec (spec)
