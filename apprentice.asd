@@ -2,6 +2,7 @@
 
 
 (asdf:defsystem #:apprentice
+  :version "0.1.0"
   :description "Library for fusing frontier and local coding agents."
   :author "Sai Karnati"
   :license "Apache 2"
@@ -60,3 +61,13 @@
 							 (:file "help")
 							 (:file "turns")
 							 (:file "input")))))))))
+
+(asdf:defsystem #:apprentice/bin
+  :version "0.1.0"
+  :defsystem-depends-on (#:deploy)
+  :depends-on (#:apprentice #:deploy)
+  :components ((:module "src"
+		:components ((:file "deploy"))))
+  :build-operation "deploy-console-op"
+  :build-pathname "apprentice"
+  :entry-point "apprentice:start-tui")

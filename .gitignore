@@ -6,6 +6,10 @@
 *.x86f
 *.o
 
+# Binaries & archives
+bin/
+*.tar.gz
+
 # ASDF
 .cache/
 system-index.txt
