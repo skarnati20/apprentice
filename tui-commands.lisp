@@ -183,6 +183,141 @@
                      :entries (build-keybind-entries modals)))
 
 
+;;;; View & Selector Modals (Models, Subagent Models, Loops, Chats)
+
+
+(defun build-model-selector-entries (active-name)
+  "Build (entries active-index) for all registered models in *MODELS-LIST*."
+  (let ((entries nil)
+        (active-idx 0))
+    (loop for m in *models-list*
+          for idx from 0 do
+            (let* ((name (model-name m))
+                   (active-p (and active-name (equalp name active-name)))
+                   (win (model-context-window m))
+                   (desc (if (and (numberp win) (plusp win))
+                             (format nil "Context window: ~a" (format-token-count win))
+                             "")))
+              (when active-p (setf active-idx idx))
+              (push (list name (if active-p "[active]" "") desc name) entries)))
+    (values (nreverse entries) active-idx)))
+
+(defun create-models-modal (scr &optional modals)
+  (declare (ignore modals))
+  (multiple-value-bind (entries active-idx)
+      (build-model-selector-entries (ignore-errors (model)))
+    (create-list-modal scr
+                       :id :models
+                       :title " Models "
+                       :entries entries
+                       :initial-selected active-idx
+                       :compact t
+                       :on-select (lambda (name next-modals)
+                                    (let ((msg (with-output-to-string (*standard-output*)
+                                                 (set-model name))))
+                                      (add-modal-output (if (plusp (length msg))
+                                                            msg
+                                                            (format nil "Set model to `~a`" name))
+                                                        next-modals))))))
+
+(defun create-subagent-models-modal (scr &optional modals)
+  (declare (ignore modals))
+  (multiple-value-bind (entries active-idx)
+      (build-model-selector-entries (ignore-errors (subagent-model)))
+    (create-list-modal scr
+                       :id :subagent-models
+                       :title " Subagent Models "
+                       :entries entries
+                       :initial-selected active-idx
+                       :compact t
+                       :on-select (lambda (name next-modals)
+                                    (let ((msg (with-output-to-string (*standard-output*)
+                                                 (set-subagent-model name))))
+                                      (add-modal-output (if (plusp (length msg))
+                                                            msg
+                                                            (format nil "Set subagent model to `~a`" name))
+                                                        next-modals))))))
+
+(defun loop-description (loop-key loop-sym)
+  (case loop-key
+    (:standard     "Standard coding agent loop")
+    (:little-coder "Local model loop with thinking and overflow retry")
+    (:apprentice   "Delegates investigation and edits to subagents")
+    (otherwise     (let ((doc (and (symbolp loop-sym) (documentation loop-sym 'function))))
+                     (if doc (one-line doc) "")))))
+
+(defun build-loop-selector-entries ()
+  "Build (entries active-index) for all registered loops in *LOOPS-LIST*."
+  (let ((entries nil)
+        (active-idx 0)
+        (cur (ignore-errors (current-loop))))
+    (loop for (loop-key . loop-sym) in *loops-list*
+          for idx from 0 do
+            (let* ((name (string-downcase (symbol-name loop-key)))
+                   (active-p (eq loop-key cur))
+                   (desc (loop-description loop-key loop-sym)))
+              (when active-p (setf active-idx idx))
+              (push (list name (if active-p "[active]" "") desc loop-key) entries)))
+    (values (nreverse entries) active-idx)))
+
+(defun create-loops-modal (scr &optional modals)
+  (declare (ignore modals))
+  (multiple-value-bind (entries active-idx)
+      (build-loop-selector-entries)
+    (create-list-modal scr
+                       :id :loops
+                       :title " Loops "
+                       :entries entries
+                       :initial-selected active-idx
+                       :compact t
+                       :on-select (lambda (loop-key next-modals)
+                                    (set-loop loop-key)
+                                    (add-modal-output
+                                     (format nil "Set loop to `~(~a~)`" loop-key)
+                                     next-modals)))))
+
+(defun build-chat-selector-entries ()
+  "Build (entries active-index) for saved conversations."
+  (let* ((convos (list-conversations *convo-store* :from-anchor t))
+         (cur-id (conversation-id (ensure-conversation)))
+         (entries nil)
+         (active-idx 0))
+    (loop for c in convos
+          for idx from 0 do
+            (let* ((cid (or (conversation-slim-id c) ""))
+                   (name (or (conversation-slim-name c) cid))
+                   (desc (conversation-slim-description c))
+                   (saved (format-timestamp (conversation-slim-last-saved c)))
+                   (active-p (and cur-id (equal cid cur-id)))
+                   (meta (format nil "~@[~a~]~@[ - ~a~]"
+                                 saved
+                                 (and desc (plusp (length desc)) desc))))
+              (when active-p (setf active-idx idx))
+              (push (list name (if active-p "[active]" "") meta cid) entries)))
+    (values (nreverse entries) active-idx)))
+
+(defun create-chats-modal (scr &optional modals)
+  (declare (ignore modals))
+  (multiple-value-bind (entries active-idx)
+      (build-chat-selector-entries)
+    (create-list-modal scr
+                       :id :chats
+                       :title " Chats "
+                       :entries entries
+                       :initial-selected active-idx
+                       :compact t
+                       :on-select (lambda (cid next-modals)
+                                    (clear-live-token-history)
+                                    (let ((msg (handler-case
+                                                   (with-output-to-string (*standard-output*)
+                                                     (load-chat cid))
+                                                 (error (e)
+                                                   (format nil "Error loading chat: ~a" e)))))
+                                      (when (plusp (length msg))
+                                        (add-modal-output (string-trim '(#\Newline #\Space) msg)
+                                                          next-modals)))))))
+
+
 ;;;; Default TUI Commands
 
 
@@ -237,90 +372,57 @@
                     :args ""
                     :help "Exit the TUI")
 
-  ;; Models
-  (register-command "model"
-                    (lambda (modals &rest args)
-                      (declare (ignore modals args))
-                      (model))
-                    :args ""
-                    :help "Show the currently active model")
-
-  (register-command "set-model"
+  ;; Combined View & Selector commands
+  (register-command "models"
                     (lambda (modals &optional name &rest rest)
                       (declare (ignore modals rest))
-                      (unless name (error "Usage: /set-model <name>"))
-                      (set-model name))
-                    :args "<name>"
-                    :help "Switch the active model")
+                      (if name
+                          (set-model name)
+                          (throw 'modal-action (list :push-modal #'create-models-modal))))
+                    :args "[name]"
+                    :help "View and select the active model")
 
-  (register-command "available-models"
-                    (lambda (modals &rest args)
-                      (declare (ignore modals args))
-                      (format nil "~{~a~^, ~}" (available-models)))
-                    :args ""
-                    :help "List all available models")
-
-  (register-command "subagent-model"
-                    (lambda (modals &rest args)
-                      (declare (ignore modals args))
-                      (subagent-model))
-                    :args ""
-                    :help "Show the active subagent model")
-
-  (register-command "set-subagent-model"
+  (register-command "subagent-models"
                     (lambda (modals &optional name &rest rest)
                       (declare (ignore modals rest))
-                      (unless name (error "Usage: /set-subagent-model <name>"))
-                      (set-subagent-model name))
-                    :args "<name>"
-                    :help "Switch the subagent model")
+                      (if name
+                          (set-subagent-model name)
+                          (throw 'modal-action (list :push-modal #'create-subagent-models-modal))))
+                    :args "[name]"
+                    :help "View and select the subagent model")
 
-  ;; Loops
-  (register-command "current-loop"
-                    (lambda (modals &rest args)
-                      (declare (ignore modals args))
-                      (current-loop))
-                    :args ""
-                    :help "Show the active agent loop")
-
-  (register-command "set-loop"
+  (register-command "loops"
                     (lambda (modals &optional loop-name &rest rest)
                       (declare (ignore modals rest))
-                      (unless loop-name (error "Usage: /set-loop <loop>"))
-                      (set-loop (parse-keyword-arg loop-name)))
-                    :args "<loop>"
-                    :help "Switch agent loop (standard, little-coder, apprentice)")
+                      (if loop-name
+                          (let ((kw (parse-keyword-arg loop-name)))
+                            (set-loop kw)
+                            (format nil "Set loop to `~(~a~)`" kw))
+                          (throw 'modal-action (list :push-modal #'create-loops-modal))))
+                    :args "[loop]"
+                    :help "View and select the active agent loop")
 
-  (register-command "available-loops"
-                    (lambda (modals &rest args)
-                      (declare (ignore modals args))
-                      (format nil "~{~(~a~)~^, ~}" (available-loops)))
-                    :args ""
-                    :help "List all available agent loops")
+  (register-command "chats"
+                    (lambda (modals &optional id &rest rest)
+                      (declare (ignore modals rest))
+                      (cond
+                        (id
+                         (clear-live-token-history)
+                         (load-chat id))
+                        ((null (list-conversations *convo-store* :from-anchor t))
+                         "No saved conversations found.")
+                        (t
+                         (throw 'modal-action (list :push-modal #'create-chats-modal)))))
+                    :args "[id]"
+                    :help "Browse and load saved conversations")
 
-  ;; Conversations
+  ;; Conversation actions
   (register-command "save-chat"
                     (lambda (modals &optional name &rest rest)
                       (declare (ignore modals rest))
                       (if name (save-chat name) (save-chat)))
                     :args "[name]"
                     :help "Save the current conversation")
-
-  (register-command "load-chat"
-                    (lambda (modals &optional id &rest rest)
-                      (declare (ignore modals rest))
-                      (unless id (error "Usage: /load-chat <id>"))
-                      (load-chat id))
-                    :args "<id>"
-                    :help "Load a saved conversation by id")
-
-  (register-command "list-chats"
-                    (lambda (modals &rest args)
-                      (declare (ignore modals args))
-                      (list-chats)
-                      nil)
-                    :args ""
-                    :help "List saved conversations")
 
   (register-command "delete-chat"
                     (lambda (modals &optional id &rest rest)
