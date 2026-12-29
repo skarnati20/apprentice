@@ -163,10 +163,59 @@
 
 (defparameter *pending-keymap* nil)
 
-(defun resize-key-p (key)
-  (or (eq key :resize)
+(defun key-named-p (key name)
+  (or (eq key name)
       (and (crt:key-p key)
-           (eq (crt:key-name key) :resize))))
+           (eq (crt:key-name key) name))))
+
+(defun resize-key-p (key)
+  (key-named-p key :resize))
+
+(defun enable-bracketed-paste ()
+  "Enable terminal bracketed paste mode and register :paste-start / :paste-end keys."
+  (ignore-errors
+    (crt:define-function-key (crt:make-key :name :paste-start)
+                             (format nil "~c[200~~" #\Escape))
+    (crt:define-function-key (crt:make-key :name :paste-end)
+                             (format nil "~c[201~~" #\Escape)))
+  (ignore-errors
+    (format *standard-output* "~c[?2004h" #\Escape)
+    (finish-output *standard-output*)))
+
+(defun disable-bracketed-paste ()
+  "Disable terminal bracketed paste mode on TUI exit."
+  (ignore-errors
+    (format *standard-output* "~c[?2004l" #\Escape)
+    (finish-output *standard-output*)))
+
+(defun read-bracketed-paste (win)
+  "Read characters from WIN until :paste-end arrives, normalizing CR/CRLF to LF."
+  (with-output-to-string (out)
+    (let ((prev-cr nil))
+      (loop for ev = (crt:get-wide-event win)
+            while ev
+            for k = (if (typep ev 'crt:event) (crt:event-key ev) ev)
+            until (key-named-p k :paste-end)
+            do (cond
+                 ((characterp k)
+                  (cond
+                    ((char= k #\Return)
+                     (write-char #\Newline out)
+                     (setf prev-cr t))
+                    ((char= k #\Newline)
+                     (unless prev-cr
+                       (write-char #\Newline out))
+                     (setf prev-cr nil))
+                    ((or (graphic-char-p k) (char= k #\Tab))
+                     (write-char k out)
+                     (setf prev-cr nil))
+                    (t
+                     (setf prev-cr nil))))
+                 ((or (key-named-p k :enter) (key-named-p k :return))
+                  (write-char #\Newline out)
+                  (setf prev-cr nil))
+                 (t
+                  (setf prev-cr nil)))))))
 
 (defun find-handler-for-key (keymap key)
   (let* ((target-map (or *pending-keymap* keymap))
@@ -187,6 +236,7 @@
 
 (declaim (ftype function
                 input-insert-char
+                input-insert-paste
                 create-input-modal
                 create-output-modal
                 create-status-modal
@@ -198,19 +248,26 @@
     (when ev
       (let ((key (if (typep ev 'crt:event) (crt:event-key ev) ev)))
         (when key
-          (if (resize-key-p key)
-              (resize-modals scr modals)
-              (let ((handler (find-handler-for-key (modal-keymap active) key)))
-                (cond
-                  ((eq handler :prefix)
-                   nil)
-                  (handler
-                   (funcall handler active modals))
-                  ((and (eq (modal-id active) :input)
-                        (characterp key)
-                        (graphic-char-p key))
-                   (input-insert-char active key))
-                  (t nil)))))))))
+          (cond
+            ((resize-key-p key)
+             (resize-modals scr modals))
+            ((key-named-p key :paste-start)
+             (let ((pasted (read-bracketed-paste (or win scr))))
+               (when (and (eq (modal-id active) :input)
+                          (plusp (length pasted)))
+                 (input-insert-paste active pasted))))
+            (t
+             (let ((handler (find-handler-for-key (modal-keymap active) key)))
+               (cond
+                 ((eq handler :prefix)
+                  nil)
+                 (handler
+                  (funcall handler active modals))
+                 ((and (eq (modal-id active) :input)
+                       (characterp key)
+                       (graphic-char-p key))
+                  (input-insert-char active key))
+                 (t nil))))))))))
 
 (defun run-loop (scr modals)
   (unwind-protect
@@ -237,6 +294,7 @@
                        (t nil))))
                  (redraw-modals scr modals)))
            #+sbcl (sb-sys:interactive-interrupt () nil)))
+    (disable-bracketed-paste)
     (ignore-errors (crt:set-mouse-event nil))
     (stop-current-processing modals)
     (close-modals modals)))
@@ -273,4 +331,5 @@
                         :cursor-visible t
                         :enable-colors t)
     (ignore-errors (crt:set-mouse-event nil))
+    (enable-bracketed-paste)
     (run-loop scr (init-modals scr))))
