@@ -57,37 +57,6 @@
        (is-allowed-path dirs (uiop:pathname-directory-pathname path))))
 
 
-;;;; Bash Permissions
-
-
-(defun starts-with-p (string prefix)
-  "True when STRING begins with PREFIX."
-  (let ((end (length prefix)))
-    (and (<= end (length string))
-         (string= prefix string :end2 end))))
-
-(defparameter *bash-whitelist*
-  '("ls" "cat" "head" "tail" "wc" "pwd" "echo" "printf" "date"
-    "which" "type" "env" "printenv" "uname" "whoami" "id"
-    "git log" "git status" "git diff" "git show" "git branch"
-    "git remote" "git stash list" "git tag"
-    "find " "grep " "rg " "ag " "fd " "sed "
-    "python " "python3 " "node " "ruby " "perl "
-    "pip show" "pip list" "npm list" "cargo metadata"
-    "df " "du " "free " "top -bn" "ps "
-    "curl -I" "curl --head"
-    ;; A trailing space marks a word boundary, so "cp " matches "cp a b"
-    ;; but not "cpufetch". rm is left off on purpose.
-    "cp " "mv " "mkdir " "touch ")
-  "Command prefixes permitted without confirmation.")
-
-(defun is-allowed-bash (command)
-  (some (lambda (x) (eq x 't))
-	(mapcar
-	 (lambda (x) (starts-with-p command x))
-	 *bash-whitelist*)))
-
-
 ;;;; Tool Macros
 
 
