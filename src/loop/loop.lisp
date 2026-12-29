@@ -103,18 +103,16 @@
 (defun call-model-for-loop (model msgs tools on-token options)
   "Invoke MODEL on MSGS and TOOLS for one loop turn.
    When ON-TOKEN is provided (unless :STREAM NIL is explicitly set) and MODEL
-   supports streaming (MODEL-EVENT-FN), pulls normalized events via
-   WITH-MODEL-STREAM and forwards :TEXT deltas to ON-TOKEN; otherwise calls
-   synchronous RUN-MODEL."
+   supports streaming (MODEL-EVENT-FN), streams via STREAM-MODEL and forwards
+   :TEXT deltas to ON-TOKEN; otherwise calls synchronous RUN-MODEL."
   (let ((stream-disabled (and (member :stream options)
 			      (null (getf options :stream)))))
     (if (and on-token (not stream-disabled) (model-event-fn model))
-	(with-model-stream (ms model msgs tools options)
-	  (loop for ev = (read-model-event ms)
-		while ev
-		do (when (eq (first ev) :text)
-		     (funcall on-token (second ev))))
-	  (model-stream-turn ms))
+	(stream-model model msgs tools
+		      :options options
+		      :on-event (lambda (ev)
+				  (when (eq (first ev) :text)
+				    (funcall on-token (second ev)))))
 	(let ((turn (apply #'run-model model msgs tools options)))
 	  (when (and on-token (turn-text turn) (plusp (length (turn-text turn))))
 	    (funcall on-token (turn-text turn)))

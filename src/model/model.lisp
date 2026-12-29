@@ -121,12 +121,16 @@
   "Seconds before a model request is abandoned. Local models on a long
    prompt can run for minutes, so this is generous by design.")
 
+(defun curl-header-args (headers)
+  "Convert (NAME VALUE) header pairs into curl -H arguments, omitting NIL values."
+  (loop for (name value) in headers
+	when value
+	  append (list "-H" (format nil "~a: ~a" name value))))
+
 (defun http-post (endpoint headers json)
   (run-argv (append (list "curl" "-s" "--max-time"
 			  (princ-to-string *http-timeout*) endpoint)
-		    (loop for (name value) in headers
-			  when value
-			    append (list "-H" (format nil "~a: ~a" name value)))
+		    (curl-header-args headers)
 		    (list "--data-binary" "@-"))
 	    :input json
 	    :limit most-positive-fixnum))
