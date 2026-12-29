@@ -302,7 +302,7 @@
                   (uiop:split-string (string text) :separator '(#\Newline))))))))
 
 
-;;;; Display Line Normalization, Selection & Rendering
+;;;; Display Line Normalization, Wrapping, Selection & Rendering
 
 
 (defun display-line->spans (line)
@@ -343,6 +343,120 @@
     (dolist (span (display-line->spans line))
       (when (and (consp span) (stringp (first span)))
         (write-string (first span) out)))))
+
+(defun sanitize-span-text (str)
+  "Normalize control characters in STR so string length matches display columns."
+  (if (or (find #\Tab str) (find #\Return str))
+      (with-output-to-string (out)
+        (loop for ch across str do
+          (cond
+            ((char= ch #\Tab) (write-string "    " out))
+            ((char= ch #\Return) nil)
+            (t (write-char ch out)))))
+      str))
+
+(defun normalize-spans (spans)
+  "Sanitize span text and drop empty spans."
+  (let ((out nil))
+    (dolist (span spans)
+      (when (and (consp span) (first span))
+        (let* ((raw (first span))
+               (str (sanitize-span-text (if (stringp raw) raw (format nil "~a" raw)))))
+          (when (plusp (length str))
+            (push (list str (second span) (third span)) out)))))
+    (nreverse out)))
+
+(defun slice-spans (spans slice-start slice-end)
+  "Return the sub-spans of SPANS covering character range [SLICE-START, SLICE-END)."
+  (let ((out nil)
+        (pos 0))
+    (dolist (span spans)
+      (destructuring-bind (str attrs fg) span
+        (let* ((slen (length str))
+               (span-start pos)
+               (span-end (+ pos slen)))
+          (when (and (< span-start slice-end) (> span-end slice-start))
+            (let ((s (max 0 (- slice-start span-start)))
+                  (e (min slen (- slice-end span-start))))
+              (when (< s e)
+                (push (list (if (and (= s 0) (= e slen))
+                                str
+                                (subseq str s e))
+                            attrs fg)
+                      out))))
+          (setf pos span-end)
+          (when (>= pos slice-end)
+            (return)))))
+    (nreverse out)))
+
+(defun wrap-span-line (spans max-w)
+  "Wrap a normalized list of (text attrs fg) SPANS into visual lines each at most MAX-W wide."
+  (cond
+    ((or (null spans) (<= max-w 0))
+     (list spans))
+    (t
+     (let ((total-len 0))
+       (dolist (span spans)
+         (incf total-len (length (first span))))
+       (if (<= total-len max-w)
+           (list spans)
+           (let ((plain (with-output-to-string (out)
+                          (dolist (span spans)
+                            (write-string (first span) out))))
+                 (pos 0)
+                 (wrapped nil))
+             (loop while (< pos total-len) do
+               (let ((end (min total-len (+ pos max-w))))
+                 (if (= end total-len)
+                     (progn
+                       (push (slice-spans spans pos end) wrapped)
+                       (setf pos end))
+                     (let ((break-pos
+                             (cond
+                               ((char= (char plain end) #\Space) end)
+                               (t
+                                (let ((sp (position #\Space plain :start pos :end end :from-end t)))
+                                  (when (and sp
+                                             (> sp pos)
+                                             (position #\Space plain :start pos :end sp :test #'char/=))
+                                    sp))))))
+                       (cond
+                         (break-pos
+                          (push (slice-spans spans pos break-pos) wrapped)
+                          (setf pos (1+ break-pos)))
+                         (t
+                          (push (slice-spans spans pos end) wrapped)
+                          (setf pos end)))))))
+             (or (nreverse wrapped) (list nil))))))))
+
+(defun wrap-display-lines (lines max-w)
+  "Normalize and wrap every expanded display line in LINES to fit within MAX-W columns."
+  (let ((out nil))
+    (dolist (line lines)
+      (let ((spans (normalize-spans (display-line->spans line))))
+        (dolist (wline (wrap-span-line spans max-w))
+          (push wline out))))
+    (nreverse out)))
+
+(defun output-viewport-width (win)
+  "Usable content width inside WIN (excluding borders, cursor gutter, and right padding)."
+  (if win
+      (max 0 (- (or (crt:width win) 0) 4))
+      80))
+
+(defun output-viewport-height (win)
+  "Usable content height inside WIN (excluding borders and a 1-line bottom padding row)."
+  (if win
+      (let ((h (or (crt:height win) 0)))
+        (if (>= h 4)
+            (- h 3)
+            (max 0 (- h 2))))
+      20))
+
+(defun output-display-lines (state win)
+  "Expand tool calls and streaming buffers in STATE and wrap lines to WIN's content width."
+  (wrap-display-lines (expand-tool-calls (output-state-lines state))
+                      (output-viewport-width win)))
 
 (defun normalize-selection-bounds (r1 c1 r2 c2)
   "Order (R1, C1) and (R2, C2) into (values start-row start-col end-row end-col)."
@@ -453,18 +567,18 @@
              (1+ (output-state-cursor-col state))))
     (t " Output ")))
 
-(defun draw-output-scrollbar (win inner-h w view-top n)
+(defun draw-output-scrollbar (win track-h view-h w view-top n)
   "Draw a subtle scrollbar thumb on the right border when content exceeds the viewport."
-  (when (and (> n inner-h) (plusp inner-h) (>= w 2))
-    (let* ((max-top (max 1 (- n inner-h)))
-           (thumb-h (max 1 (round (* inner-h (/ (float inner-h) n)))))
-           (track (max 0 (- inner-h thumb-h)))
+  (when (and (> n view-h) (plusp track-h) (plusp view-h) (>= w 2))
+    (let* ((max-top (max 1 (- n view-h)))
+           (thumb-h (max 1 (min track-h (round (* track-h (/ (float view-h) n))))))
+           (track (max 0 (- track-h thumb-h)))
            (thumb-y (+ 1 (round (* track (/ (float view-top) max-top))))))
-      (loop for y from thumb-y below (min (1+ inner-h) (+ thumb-y thumb-h)) do
+      (loop for y from thumb-y below (min (1+ track-h) (+ thumb-y thumb-h)) do
         (crt:add-string win "█" :y y :x (1- w) :fgcolor :cyan)))))
 
 (defun clamp-output-cursor-and-view (state lines inner-h)
-  "Clamp cursor-row, cursor-col, and view-top against LINES and viewport height INNER-H."
+  "Clamp cursor-row, cursor-col, mark, and view-top against LINES and viewport height INNER-H."
   (let* ((n (length lines))
          (max-row (max 0 (1- n)))
          (max-top (max 0 (- n inner-h))))
@@ -473,7 +587,9 @@
        (setf (output-state-cursor-row state) 0
              (output-state-cursor-col state) 0
              (output-state-view-top state) 0
-             (output-state-scroll-offset state) 0))
+             (output-state-scroll-offset state) 0
+             (output-state-mark-row state) nil
+             (output-state-mark-col state) nil))
       ((and (output-state-follow-p state) (null (output-state-mark-row state)))
        (setf (output-state-cursor-row state) max-row
              (output-state-view-top state) max-top
@@ -491,6 +607,12 @@
          (when (>= row (+ top inner-h))
            (setf top (1+ (- row inner-h))))
          (setf top (min (max 0 top) max-top))
+         (when (output-state-mark-row state)
+           (let* ((mrow (min (max 0 (output-state-mark-row state)) max-row))
+                  (mlen (length (display-line->plain-text (nth mrow lines)))))
+             (setf (output-state-mark-row state) mrow
+                   (output-state-mark-col state)
+                   (min (max 0 (or (output-state-mark-col state) 0)) mlen))))
          (setf (output-state-cursor-row state) row
                (output-state-cursor-col state) col
                (output-state-view-top state) top
@@ -502,11 +624,12 @@
       (crt:clear win)
       (let* ((h (or (crt:height win) 0))
              (w (or (crt:width win) 0))
-             (inner-h (max 0 (- h 2)))
-             (inner-w (max 0 (- w 4)))
+             (track-h (max 0 (- h 2)))
+             (inner-h (output-viewport-height win))
+             (inner-w (output-viewport-width win))
              (color-pair (if active-p '(:cyan :black) '(:white :black)))
              (border-attr (if active-p '(:bold) '(:dim)))
-             (lines (expand-tool-calls (output-state-lines state)))
+             (lines (output-display-lines state win))
              (n (length lines)))
         (when (and (plusp inner-h) (plusp inner-w))
           (clamp-output-cursor-and-view state lines inner-h)
@@ -533,7 +656,7 @@
                             (render-styled-line win line y 2 inner-w)))))))
         ;; Draw colored outline + mode/position title + scrollbar after content
         (draw-box-outline win (output-title-string state n active-p) color-pair border-attr)
-        (draw-output-scrollbar win inner-h w (output-state-view-top state) n)
+        (draw-output-scrollbar win track-h inner-h w (output-state-view-top state) n)
         ;; Leave terminal cursor on active buffer position when Output is focused
         (when (and active-p (plusp inner-h) (plusp inner-w))
           (let* ((cur-y (if (plusp n)
@@ -740,10 +863,10 @@
          (active-p (eq modal (current-modal modals))))
     (when state
       (bt:with-lock-held (*output-lock*)
-        (let* ((lines (expand-tool-calls (output-state-lines state)))
+        (let* ((lines (output-display-lines state win))
                (n (length lines))
                (max-row (max 0 (1- n)))
-               (inner-h (if win (max 1 (- (crt:height win) 2)) 20)))
+               (inner-h (max 1 (output-viewport-height win))))
           (setf (output-state-copy-notice state) nil)
           (when (plusp n)
             (when (output-state-follow-p state)
@@ -763,7 +886,7 @@
          (active-p (eq modal (current-modal modals))))
     (when state
       (bt:with-lock-held (*output-lock*)
-        (let* ((lines (expand-tool-calls (output-state-lines state)))
+        (let* ((lines (output-display-lines state win))
                (n (length lines)))
           (setf (output-state-copy-notice state) nil)
           (when (plusp n)
@@ -782,7 +905,7 @@
          (active-p (eq modal (current-modal modals))))
     (when state
       (bt:with-lock-held (*output-lock*)
-        (let* ((lines (expand-tool-calls (output-state-lines state)))
+        (let* ((lines (output-display-lines state win))
                (n (length lines)))
           (setf (output-state-copy-notice state) nil)
           (cond
@@ -821,12 +944,14 @@
          (line-count 0))
     (when state
       (bt:with-lock-held (*output-lock*)
-        (let* ((lines (expand-tool-calls (output-state-lines state)))
+        (let* ((lines (output-display-lines state win))
                (n (length lines)))
           (when (plusp n)
             (let* ((r2 (min (max 0 (output-state-cursor-row state)) (1- n)))
                    (c2 (output-state-cursor-col state))
-                   (r1 (or (output-state-mark-row state) r2))
+                   (r1 (if (output-state-mark-row state)
+                           (min (max 0 (output-state-mark-row state)) (1- n))
+                           r2))
                    (c1 (if (output-state-mark-row state)
                            (or (output-state-mark-col state) 0)
                            c2)))
@@ -896,14 +1021,14 @@
                      (lambda (m modals &rest args)
                        (declare (ignore args))
                        (let* ((win (modal-window m))
-                              (step (if win (max 1 (- (crt:height win) 2)) 10)))
+                              (step (if win (max 1 (output-viewport-height win)) 10)))
                          (output-move-vertical m modals (- step))))
                      "Scroll output up one page")
   (add-modal-binding modal :page-down
                      (lambda (m modals &rest args)
                        (declare (ignore args))
                        (let* ((win (modal-window m))
-                              (step (if win (max 1 (- (crt:height win) 2)) 10)))
+                              (step (if win (max 1 (output-viewport-height win)) 10)))
                          (output-move-vertical m modals step)))
                      "Scroll output down one page")
   (add-modal-binding modal #\Space
