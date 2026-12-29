@@ -41,6 +41,7 @@ rm -f "${REPO_ROOT}/bin/apprentice"
 echo "==> Building apprentice with Deploy..."
 sbcl --noinform --non-interactive \
      --load "${QL_SETUP}" \
+     --eval '(ql:quickload :deploy)' \
      --eval '(asdf:load-asd (truename "apprentice.asd"))' \
      --eval '(ql:quickload :apprentice/bin)' \
      --eval '(asdf:operate :deploy-op :apprentice/bin :force t)'
