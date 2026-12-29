@@ -44,6 +44,8 @@
 			      :serial t
 			      :components ((:file "chat")
 					   (:file "modal")
+					   (:file "text")
+					   (:file "markdown")
 					   (:file "workspace")
 					   (:file "tui")
 					   (:module "commands"
@@ -52,7 +54,8 @@
 							 (:file "definitions")))
 					   (:module "modals"
 					    :serial t
-					    :components ((:file "output")
+					    :components ((:file "text-view")
+							 (:file "output")
 							 (:file "status")
 							 (:file "help")
 							 (:file "turns")

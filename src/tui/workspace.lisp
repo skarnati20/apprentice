@@ -42,6 +42,28 @@
               (list in-y 0 input-h sw)
               (list st-y 0 status-h sw)))))
 
+(defun compute-popup-layout (sh sw)
+  "Compute centered popup geometry (y x h w) for a full-size popup modal."
+  (let* ((sh (max 1 (or sh 1)))
+         (sw (max 1 (or sw 1)))
+         (h (min sh (max 3 (min (- sh 2) (max 10 (floor (* sh 75) 100))))))
+         (w (min sw (max 10 (min (- sw 4) (max 56 (floor (* sw 85) 100))))))
+         (y (max 0 (floor (- sh h) 2)))
+         (x (max 0 (floor (- sw w) 2))))
+    (list y x h w)))
+
+(defun compute-compact-popup-layout (sh sw item-count)
+  "Compute snug centered popup geometry (y x h w) sized to fit ITEM-COUNT rows."
+  (let* ((sh (max 1 (or sh 1)))
+         (sw (max 1 (or sw 1)))
+         (max-h (max 3 (min (- sh 2) (max 10 (floor (* sh 75) 100)))))
+         (desired-h (+ (max 1 item-count) 4))
+         (h (min sh (max 5 (min max-h desired-h))))
+         (w (min sw (max 10 (min (- sw 4) (max 48 (floor (* sw 70) 100))))))
+         (y (max 0 (floor (- sh h) 2)))
+         (x (max 0 (floor (- sw w) 2))))
+    (list y x h w)))
+
 (defun split-span (total count idx)
   "Partition integer TOTAL into COUNT contiguous spans and return (values offset size) for IDX."
   (if (<= count 1)

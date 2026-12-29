@@ -52,11 +52,11 @@
       (format nil "~{~a~^ ~}" (mapcar #'format-single-key spec))
       (format-single-key spec)))
 
-(defun collect-modal-keybind-docs (modal)
-  "Return deduplicated list of (key-label description) pairs for MODAL."
+(defun collect-keybind-docs (pairs)
+  "Return deduplicated list of (key-label description) pairs from raw (spec desc) PAIRS."
   (let ((seen nil)
         (out nil))
-    (dolist (pair (modal-keybind-docs modal))
+    (dolist (pair pairs)
       (destructuring-bind (spec desc) pair
         (let* ((label (format-key-spec spec))
                (sig (cons label desc)))
@@ -65,9 +65,18 @@
             (push (list label desc) out)))))
     (nreverse out)))
 
+(defun collect-modal-keybind-docs (modal)
+  "Return deduplicated list of (key-label description) pairs for MODAL."
+  (collect-keybind-docs (modal-keybind-docs modal)))
+
 (defun build-keybind-entries (modals)
   "Build section + keybind entries for the Keybinds popup modal from MODALS."
   (let ((entries nil))
+    (when *global-keybind-docs*
+      (push (list :section "Global") entries)
+      (dolist (d (collect-keybind-docs *global-keybind-docs*))
+        (destructuring-bind (label desc) d
+          (push (list (format nil "  ~a" label) "" desc) entries))))
     (dolist (m modals)
       (let ((title (string-capitalize (symbol-name (modal-id m))))
             (docs (collect-modal-keybind-docs m)))

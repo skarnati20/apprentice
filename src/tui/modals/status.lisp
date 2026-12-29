@@ -107,55 +107,31 @@
                 (format-token-count window))
         (format-token-count ctx))))
 
-(defun render-status-spans (win spans y start-x max-w)
-  "Render styled (text attrs fg) SPANS on row Y starting at START-X, clipped to MAX-W."
-  (when (plusp max-w)
-    (let ((col 0))
-      (dolist (span spans)
-        (when (< col max-w)
-          (destructuring-bind (str attrs fg) span
-            (let* ((avail (- max-w col))
-                   (chunk (if (> (length str) avail) (subseq str 0 avail) str))
-                   (clen (length chunk)))
-              (when (plusp clen)
-                (crt:add-string win chunk
-                                :y y :x (+ start-x col)
-                                :attributes attrs
-                                :fgcolor fg)
-                (incf col clen)))))))))
-
 (defun render-status-window (win active-p &optional modals)
-  (when (and win (open-stream-p win))
-    (bt:with-lock-held (*output-lock*)
-      (crt:clear win)
-      (let* ((h (or (crt:height win) 0))
-             (w (or (crt:width win) 0))
-             (color-pair (if active-p '(:cyan :black) '(:white :black)))
-             (border-attr (if active-p '(:bold) '(:dim))))
-        ;; Draw colored outline
-        (draw-box-outline win " Status " color-pair border-attr)
-        ;; Render left status (or active command completion hint) and right-aligned tokens
-        (when (and (>= h 3) (>= w 5))
-          (let* ((hint-spans (when (fboundp 'status-command-hint-spans)
-                               (status-command-hint-spans (or modals *active-modals*))))
-                 (right-str (status-token-string))
-                 (inner-w (- w 4))
-                 (right-len (length right-str)))
-            (if (<= right-len inner-w)
-                (let* ((max-left (max 0 (- inner-w right-len 2)))
-                       (right-x (+ 2 (- inner-w right-len))))
-                  (if hint-spans
-                      (render-status-spans win hint-spans 1 2 max-left)
-                      (let* ((left-str (status-string))
-                             (disp-left (if (> (length left-str) max-left)
-                                            (subseq left-str 0 max-left)
-                                            left-str)))
-                        (when (plusp (length disp-left))
-                          (crt:add-string win disp-left :y 1 :x 2))))
-                  (crt:add-string win right-str :y 1 :x right-x))
-                (let ((disp-right (subseq right-str 0 inner-w)))
-                  (crt:add-string win disp-right :y 1 :x 2)))))
-        (crt:mark-for-refresh win)))))
+  (with-modal-frame (win h w)
+    (multiple-value-bind (color-pair border-attr) (modal-border-style active-p)
+      (draw-box-outline win " Status " color-pair border-attr)
+      ;; Render left status (or active command completion hint) and right-aligned tokens
+      (when (and (>= h 3) (>= w 5))
+        (let* ((hint-spans (when (fboundp 'status-command-hint-spans)
+                             (status-command-hint-spans (or modals *active-modals*))))
+               (right-str (status-token-string))
+               (inner-w (- w 4))
+               (right-len (length right-str)))
+          (if (<= right-len inner-w)
+              (let* ((max-left (max 0 (- inner-w right-len 2)))
+                     (right-x (+ 2 (- inner-w right-len))))
+                (if hint-spans
+                    (render-styled-spans win hint-spans 1 2 max-left)
+                    (let* ((left-str (status-string))
+                           (disp-left (if (> (length left-str) max-left)
+                                          (subseq left-str 0 max-left)
+                                          left-str)))
+                      (when (plusp (length disp-left))
+                        (crt:add-string win disp-left :y 1 :x 2))))
+                (crt:add-string win right-str :y 1 :x right-x))
+              (let ((disp-right (subseq right-str 0 inner-w)))
+                (crt:add-string win disp-right :y 1 :x 2))))))))
 
 (defun refresh-status-modal (&optional modals)
   "Signal that status needs to be refreshed on the next frame."
@@ -163,22 +139,16 @@
   (request-tui-redraw))
 
 (defun create-status-modal (h w &optional (y 0) (x 0))
-  (let* ((win (make-instance 'crt:window
-                             :height h
-                             :width w
-                             :position (list y x)
-                             :enable-function-keys t
-                             :input-blocking *tui-poll-interval-ms*))
-         (modal (make-modal
-                 :id :status
-                 :window win
-                 :text-p nil
-                 :activatable-p nil
-                 :geometry-fn (lambda (sh sw) (nth-value 2 (compute-layout sh sw)))
-                 :render-fn (lambda (m scr &optional modals)
-                              (declare (ignore scr))
-                              (let ((w (modal-window m))
-                                    (active-p (eq m (current-modal (or modals *active-modals*)))))
-                                (when w
-                                  (render-status-window w active-p modals)))))))
-    modal))
+  (let ((win (make-modal-window h w :y y :x x)))
+    (make-modal
+     :id :status
+     :window win
+     :text-p nil
+     :activatable-p nil
+     :geometry-fn (lambda (sh sw) (nth-value 2 (compute-layout sh sw)))
+     :render-fn (lambda (m scr &optional modals)
+                  (declare (ignore scr))
+                  (let ((w (modal-window m))
+                        (active-p (eq m (current-modal (or modals *active-modals*)))))
+                    (when w
+                      (render-status-window w active-p modals)))))))

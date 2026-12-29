@@ -22,30 +22,6 @@
   (close-on-select t)
   (select-hint "Enter: select"))
 
-(defun compute-help-layout (sh sw)
-  "Compute centered popup geometry (y x h w) for a full-size list modal."
-  (let* ((sh (max 1 (or sh 1)))
-         (sw (max 1 (or sw 1)))
-         (h (max 3 (min (- sh 2) (max 10 (floor (* sh 75) 100)))))
-         (w (max 10 (min (- sw 4) (max 56 (floor (* sw 85) 100)))))
-         (h (min h sh))
-         (w (min w sw))
-         (y (max 0 (floor (- sh h) 2)))
-         (x (max 0 (floor (- sw w) 2))))
-    (list y x h w)))
-
-(defun compute-compact-list-layout (sh sw item-count)
-  "Compute snug centered popup geometry (y x h w) sized to fit ITEM-COUNT rows."
-  (let* ((sh (max 1 (or sh 1)))
-         (sw (max 1 (or sw 1)))
-         (max-h (max 3 (min (- sh 2) (max 10 (floor (* sh 75) 100)))))
-         (desired-h (+ (max 1 item-count) 4))
-         (h (min sh (max 5 (min max-h desired-h))))
-         (w (min sw (max 10 (min (- sw 4) (max 48 (floor (* sw 70) 100))))))
-         (y (max 0 (floor (- sh h) 2)))
-         (x (max 0 (floor (- sw w) 2))))
-    (list y x h w)))
-
 (defun help-visible-rows (win)
   "Number of rows visible inside the list modal (reserving border + footer)."
   (let ((h (or (crt:height win) 0)))
@@ -67,16 +43,11 @@
           (help-state-scroll-offset state) off)))
 
 (defun render-help-window (win state active-p)
-  (when (and win (open-stream-p win))
-    (bt:with-lock-held (*output-lock*)
-      (crt:clear win)
-      (let* ((h (or (crt:height win) 0))
-             (w (or (crt:width win) 0))
-             (inner-w (max 0 (- w 4)))
-             (entries (help-state-entries state))
-             (n (length entries))
-             (color-pair (if active-p '(:cyan :black) '(:white :black)))
-             (border-attr (if active-p '(:bold) '(:dim))))
+  (with-modal-frame (win h w)
+    (let* ((inner-w (max 0 (- w 4)))
+           (entries (help-state-entries state))
+           (n (length entries)))
+      (multiple-value-bind (color-pair border-attr) (modal-border-style active-p)
         (help-clamp-selection state win)
         (when (and (>= h 4) (plusp inner-w))
           (let* ((vis (help-visible-rows win))
@@ -180,8 +151,7 @@
                             :attributes '(:dim)
                             :fgcolor :white)))
         ;; Draw outline last so borders/corners remain crisp
-        (draw-box-outline win (help-state-title state) color-pair border-attr)
-        (crt:mark-for-refresh win)))))
+        (draw-box-outline win (help-state-title state) color-pair border-attr)))))
 
 (defun help-move-selection (modal delta)
   (let ((state (modal-data modal))
@@ -210,62 +180,37 @@
             (funcall on-select val modals))))))
 
 (defun set-help-bindings (modal &key on-select)
-  (add-modal-binding modal :up
-                     (lambda (m modals &rest args)
-                       (declare (ignore modals args))
-                       (help-move-selection m -1))
-                     "Move selection up")
-  (add-modal-binding modal :down
-                     (lambda (m modals &rest args)
-                       (declare (ignore modals args))
-                       (help-move-selection m 1))
-                     "Move selection down")
-  (add-modal-binding modal #\k
-                     (lambda (m modals &rest args)
-                       (declare (ignore modals args))
-                       (help-move-selection m -1))
-                     "Move selection up")
-  (add-modal-binding modal #\j
-                     (lambda (m modals &rest args)
-                       (declare (ignore modals args))
-                       (help-move-selection m 1))
-                     "Move selection down")
+  (bind-keys modal (list :up #\k)
+             (lambda (m &rest args)
+               (declare (ignore args))
+               (help-move-selection m -1))
+             "Move selection up")
+  (bind-keys modal (list :down #\j)
+             (lambda (m &rest args)
+               (declare (ignore args))
+               (help-move-selection m 1))
+             "Move selection down")
   (add-modal-binding modal :page-up
-                     (lambda (m modals &rest args)
-                       (declare (ignore modals args))
+                     (lambda (m &rest args)
+                       (declare (ignore args))
                        (help-move-selection m (- (help-visible-rows (modal-window m)))))
                      "Scroll up one page")
   (add-modal-binding modal :page-down
-                     (lambda (m modals &rest args)
-                       (declare (ignore modals args))
+                     (lambda (m &rest args)
+                       (declare (ignore args))
                        (help-move-selection m (help-visible-rows (modal-window m))))
                      "Scroll down one page")
   (when on-select
-    (add-modal-binding modal #\newline
-                       (lambda (m modals &rest args)
-                         (declare (ignore args))
-                         (list-modal-select m modals))
-                       "Select highlighted item")
-    (add-modal-binding modal #\return
-                       (lambda (m modals &rest args)
-                         (declare (ignore args))
-                         (list-modal-select m modals))
-                       "Select highlighted item"))
-  (add-modal-binding modal #\q
-                     (lambda (m modals &rest args)
-                       (declare (ignore m args))
-                       (throw 'modal-action (pop-modal modals)))
-                     "Close modal")
-  (add-modal-binding modal #\Q
-                     (lambda (m modals &rest args)
-                       (declare (ignore m args))
-                       (throw 'modal-action (pop-modal modals)))
-                     "Close modal")
-  (add-modal-binding modal :escape
-                     (lambda (m modals &rest args)
-                       (declare (ignore m args))
-                       (throw 'modal-action (pop-modal modals)))
-                     "Close modal"))
+    (bind-keys modal (list #\newline #\return)
+               (lambda (m modals &rest args)
+                 (declare (ignore args))
+                 (list-modal-select m modals))
+               "Select highlighted item"))
+  (bind-keys modal (list #\q #\Q :escape)
+             (lambda (m modals &rest args)
+               (declare (ignore m args))
+               (throw 'modal-action (pop-modal modals)))
+             "Close modal"))
 
 (defun create-list-modal (scr &key (id :list) (title " List ") entries
                                 (initial-selected 0) on-select
@@ -278,16 +223,10 @@
          (sw (max 1 (or (and scr (crt:width scr)) 80)))
          (count (length entries))
          (geom-fn (if compact
-                      (lambda (h w) (compute-compact-list-layout h w count))
-                      #'compute-help-layout)))
+                      (lambda (h w) (compute-compact-popup-layout h w count))
+                      #'compute-popup-layout)))
     (destructuring-bind (y x h w) (funcall geom-fn sh sw)
-      (let* ((win (make-instance 'crt:window
-                                 :height h
-                                 :width w
-                                 :position (list y x)
-                                 :enable-function-keys t
-                                 :enable-scrolling nil
-                                 :input-blocking *tui-poll-interval-ms*))
+      (let* ((win (make-modal-window h w :y y :x x))
              (state (make-help-state :title title
                                      :entries entries
                                      :selected (or initial-selected 0)

@@ -3,15 +3,25 @@
 (in-package :apprentice)
 
 
-;;;; Modal State & Locks
+;;;; Modal State, Timing & Locks
 
 
 (defvar *output-lock* (bt:make-lock "tui-output-lock"))
 (defvar *active-modals* nil)
+(defparameter *tui-poll-interval-ms* 25
+  "Input polling timeout in milliseconds used by the main TUI event loop.")
 
 
-;;;; Drawing Helpers
+;;;; Drawing & Window Helpers
 
+
+(defun modal-border-style (active-p &optional targeted-p)
+  "Return (values color-pair border-attr) for a modal border."
+  (values (cond
+            (active-p '(:cyan :black))
+            (targeted-p '(:yellow :black))
+            (t '(:white :black)))
+          (if (or active-p targeted-p) '(:bold) '(:dim))))
 
 (defun draw-box-outline (win title color-pair border-attr)
   "Draw a bordered rectangle around WIN with an optional TITLE, safely bounded to WIN's size."
@@ -27,9 +37,38 @@
           (crt:add-string win disp-title :y 0 :x 2
                           :color-pair color-pair :attributes border-attr))))))
 
+(defun make-modal-window (h w &key (y 0) (x 0) (enable-scrolling nil))
+  "Create a Croatoan window configured with standard TUI modal defaults."
+  (make-instance 'crt:window
+                 :height h
+                 :width w
+                 :position (list y x)
+                 :enable-function-keys t
+                 :enable-scrolling enable-scrolling
+                 :input-blocking *tui-poll-interval-ms*))
+
+(defmacro with-modal-frame ((win h-var w-var) &body body)
+  "Acquire *OUTPUT-LOCK*, clear WIN, bind H-VAR and W-VAR to WIN's dimensions,
+   execute BODY, and mark WIN for refresh."
+  (let ((w-sym (gensym "WIN")))
+    `(let ((,w-sym ,win))
+       (when (and ,w-sym (open-stream-p ,w-sym))
+         (bt:with-lock-held (*output-lock*)
+           (crt:clear ,w-sym)
+           (let ((,h-var (or (crt:height ,w-sym) 0))
+                 (,w-var (or (crt:width ,w-sym) 0)))
+             ,@body)
+           (crt:mark-for-refresh ,w-sym))))))
+
 
 ;;;; Modal Struct & Keymaps
 
+
+(defparameter *global-keymap* (make-instance 'crt:keymap)
+  "Shared parent keymap inherited by main workspace modals (Input, Output).")
+
+(defparameter *global-keybind-docs* nil
+  "List of (key-spec description) pairs registered on *GLOBAL-KEYMAP*.")
 
 (defun make-modal-keymap (&optional (parent nil))
   (if parent
@@ -50,12 +89,24 @@
   (on-char-fn nil)
   (on-paste-fn nil))
 
+(defun add-global-binding (keybind fn &optional (description ""))
+  "Bind KEYBIND to FN on *GLOBAL-KEYMAP* and record DESCRIPTION for /keybinds."
+  (crt:bind *global-keymap* keybind fn)
+  (setf *global-keybind-docs*
+        (append *global-keybind-docs*
+                (list (list keybind (or description ""))))))
+
 (defun add-modal-binding (modal keybind fn &optional (description ""))
   (let ((keymap (modal-keymap modal)))
     (crt:bind keymap keybind fn)
     (setf (modal-keybind-docs modal)
           (append (modal-keybind-docs modal)
                   (list (list keybind (or description "")))))))
+
+(defun bind-keys (modal key-specs fn &optional (description ""))
+  "Bind every key spec in KEY-SPECS on MODAL to FN with DESCRIPTION."
+  (dolist (spec key-specs)
+    (add-modal-binding modal spec fn description)))
 
 
 ;;;; Modal Queries & Stack Operations

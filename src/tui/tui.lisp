@@ -4,18 +4,26 @@
 
 
 (declaim (ftype function
+                dispatch-command
                 create-input-modal
                 create-output-modal
                 create-status-modal
-                stop-current-processing))
+                add-modal-output
+                add-modal-prompt
+                append-modal-stream-token
+                add-modal-tool-call
+                commit-modal-reply
+                clear-active-reply-lines
+                refresh-status-modal
+                set-live-token-history
+                clear-live-token-history))
+
 
 ;;;; TUI Runtime State
 
 
 (defvar *tui-redraw-lock* (bt:make-lock "tui-redraw-lock"))
 (defvar *tui-needs-redraw* nil)
-(defparameter *tui-poll-interval-ms* 25
-  "Input polling timeout in milliseconds used by the main TUI event loop.")
 
 (defun request-tui-redraw ()
   (bt:with-lock-held (*tui-redraw-lock*)
@@ -30,10 +38,25 @@
 ;;;; Global Keymap
 
 
-(defparameter *global-keymap* (make-instance 'crt:keymap))
-
 (defun set-global-keymap ()
-  (setf (crt:bindings *global-keymap*) nil))
+  "Populate *GLOBAL-KEYMAP* with workspace bindings shared by Input and Output modals."
+  (setf (crt:bindings *global-keymap*) nil
+        *global-keybind-docs* nil)
+  (add-global-binding (code-char 14)
+                      (lambda (&rest args)
+                        (declare (ignore args))
+                        (throw 'modal-action :new-output-window))
+                      "Create new output window")
+  (add-global-binding (code-char 23)
+                      (lambda (&rest args)
+                        (declare (ignore args))
+                        (throw 'modal-action :cycle-layout))
+                      "Cycle window layout configuration")
+  (add-global-binding (list (code-char 24) #\o)
+                      (lambda (&rest args)
+                        (declare (ignore args))
+                        (throw 'modal-action :switch-modal))
+                      "Switch focus to next modal"))
 
 (set-global-keymap)
 
@@ -70,38 +93,28 @@
 
 (defun read-bracketed-paste (win)
   "Read characters from WIN until :paste-end arrives, normalizing CR/CRLF to LF."
-  (with-output-to-string (out)
-    (let ((prev-cr nil)
-          (orig-blocking (ignore-errors (crt:input-blocking win))))
-      (unwind-protect
-          (progn
-            (ignore-errors (setf (crt:input-blocking win) t))
-            (loop for ev = (crt:get-wide-event win)
-                  for k = (and ev (if (typep ev 'crt:event) (crt:event-key ev) ev))
-                  while k
-                  until (key-named-p k :paste-end)
-                  do (cond
-                       ((characterp k)
-                        (cond
-                          ((char= k #\Return)
-                           (write-char #\Newline out)
-                           (setf prev-cr t))
-                          ((char= k #\Newline)
-                           (unless prev-cr
-                             (write-char #\Newline out))
-                           (setf prev-cr nil))
-                          ((or (graphic-char-p k) (char= k #\Tab))
-                           (write-char k out)
-                           (setf prev-cr nil))
-                          (t
-                           (setf prev-cr nil))))
-                       ((or (key-named-p k :enter) (key-named-p k :return))
-                        (write-char #\Newline out)
-                        (setf prev-cr nil))
-                       (t
-                        (setf prev-cr nil)))))
-        (ignore-errors
-          (setf (crt:input-blocking win) (or orig-blocking *tui-poll-interval-ms*)))))))
+  (let ((raw
+          (with-output-to-string (out)
+            (let ((orig-blocking (ignore-errors (crt:input-blocking win))))
+              (unwind-protect
+                  (progn
+                    (ignore-errors (setf (crt:input-blocking win) t))
+                    (loop for ev = (crt:get-wide-event win)
+                          for k = (and ev (if (typep ev 'crt:event) (crt:event-key ev) ev))
+                          while k
+                          until (key-named-p k :paste-end)
+                          do (cond
+                               ((characterp k)
+                                (when (or (char= k #\Return)
+                                          (char= k #\Newline)
+                                          (char= k #\Tab)
+                                          (graphic-char-p k))
+                                  (write-char k out)))
+                               ((or (key-named-p k :enter) (key-named-p k :return))
+                                (write-char #\Newline out)))))
+                (ignore-errors
+                  (setf (crt:input-blocking win) (or orig-blocking *tui-poll-interval-ms*))))))))
+    (normalize-newlines raw)))
 
 (defun find-handler-for-key (keymap key)
   (let* ((target-map (or *pending-keymap* keymap))
@@ -119,6 +132,83 @@
       (t
        (setf *pending-keymap* nil)
        nil))))
+
+
+;;;; Chat & Slash-Command Controller
+
+
+(defun trim-input (input)
+  (string-trim '(#\Space #\Tab #\Newline #\Return) input))
+
+(defun slash-command-p (input)
+  (and (plusp (length input))
+       (char= (char input 0) #\/)))
+
+(defun eval-slash-function (line modals)
+  (let* ((line-split (remove "" (uiop:split-string (trim-input line) :separator " ")
+                             :test #'string=))
+         (cmd-name (first line-split))
+         (args (cdr line-split))
+         (result nil)
+         (output (with-output-to-string (*standard-output*)
+                   (setf result (apply #'dispatch-command cmd-name modals args)))))
+    (cond
+      ((plusp (length output)) output)
+      (result (format nil "~a" result))
+      (t nil))))
+
+(defun on-completion (reply &optional modals output-id)
+  (clear-live-token-history output-id)
+  (commit-modal-reply reply (or modals *active-modals*) :output-id output-id)
+  (refresh-status-modal (or modals *active-modals*)))
+
+(defun stop-current-processing (&optional modals)
+  (bt:with-lock-held (*tui-chat-lock*)
+    (setf *message-queue* nil
+          *chat-processing* nil))
+  (dolist (sess (workspace-all-sessions))
+    (stop-chat-session sess))
+  (close-active-stream)
+  (clear-live-token-history)
+  (when (and *chat-thread* (bt:thread-alive-p *chat-thread*))
+    (ignore-errors (bt:destroy-thread *chat-thread*)))
+  (setf *chat-thread* nil)
+  (let ((targets (or modals *active-modals*)))
+    (when (listp targets)
+      (dolist (m targets)
+        (when (output-modal-p m)
+          (clear-active-reply-lines m)))))
+  (request-tui-redraw))
+
+(defun handle-input (input modals &optional display-text)
+  (let ((trimmed (trim-input input))
+        (disp (trim-input (or display-text input)))
+        (target-id (workspace-active-output-id)))
+    (when (plusp (length trimmed))
+      (if (slash-command-p trimmed)
+          (let ((res (eval-slash-function trimmed modals)))
+            (sync-active-session-conversation)
+            (add-modal-output (format nil "> ~a" disp) modals :markdown nil :output-id target-id)
+            (when (and res (not (string= res "")))
+              (add-modal-output (format nil "~a" res) modals :output-id target-id))
+            (refresh-status-modal modals))
+          ;; Normal chat input: display compact pill text in target Output, send full expanded text to model
+          (let ((sess (and target-id (workspace-session-for target-id))))
+            (add-modal-prompt disp modals :output-id target-id)
+            (enqueue-chat-message trimmed
+                                  :session sess
+                                  :on-token (lambda (chunk)
+                                              (append-modal-stream-token chunk nil :output-id target-id))
+                                  :on-tool-call (lambda (name args result)
+                                                  (add-modal-tool-call name args result nil :output-id target-id))
+                                  :on-turn (lambda (turn msgs)
+                                             (declare (ignore turn))
+                                             (set-live-token-history msgs target-id)
+                                             (when (or (null target-id)
+                                                       (eq target-id (workspace-active-output-id)))
+                                               (request-tui-redraw)))
+                                  :on-completion (lambda (reply)
+                                                   (on-completion reply nil target-id))))))))
 
 
 ;;;; Event Dispatch & Main Loop
@@ -246,7 +336,7 @@
         (destructuring-bind (in-y in-x in-h in-w) in-geom
           (destructuring-bind (st-y st-x st-h st-w) status-geom
             (let* ((out-modal (create-output-modal out-h out-w out-y out-x first-id))
-                   (in-modal (create-input-modal in-h in-w in-y in-x))
+                   (in-modal (create-input-modal in-h in-w :y in-y :x in-x :on-submit #'handle-input))
                    (status-modal (create-status-modal st-h st-w st-y st-x)))
               (setf (gethash first-id (tui-workspace-input-states ws))
                     (modal-data in-modal))

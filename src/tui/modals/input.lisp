@@ -16,42 +16,38 @@
   label)
 
 (defstruct input-state
-  ;; Vector or list of CHARACTER and PASTE-ITEM elements; each PASTE-ITEM is
-  ;; treated as one atomic unit for cursor movement and backspace deletion.
-  (items nil)
-  (cursor-pos 0)
+  ;; Two-list zipper of CHARACTER and PASTE-ITEM elements:
+  ;; BEFORE holds items left of the cursor in reverse order;
+  ;; AFTER holds items right of the cursor in forward order.
+  ;; Each PASTE-ITEM is treated as one atomic unit for movement and deletion.
+  (before nil)
+  (after nil)
   (next-paste-id 1)
   ;; Active Tab-completion cycling state
   (completion-seed nil)
   (completion-index 0))
 
-(defun trim-input (input)
-  (string-trim '(#\Space #\Tab #\Newline #\Return) input))
-
 (defun make-paste-pill (id text)
-  "Construct a PASTE-ITEM with a concise Claude Code-style pill label."
+  "Construct a PASTE-ITEM with a concise pill label."
   (let* ((nl-count (count #\Newline text))
          (label (if (plusp nl-count)
                     (format nil "[Pasted text #~d +~d line~:p]" id nl-count)
                     (format nil "[Pasted text #~d (~d chars)]" id (length text)))))
     (make-paste-item :id id :text text :label label)))
 
-(defun input-items->expanded-string (items)
-  "Expand ITEMS into the full text string sent to the model (unwrapping all paste pills)."
-  (with-output-to-string (out)
-    (dolist (it items)
-      (cond
-        ((characterp it) (write-char it out))
-        ((paste-item-p it) (write-string (paste-item-text it) out))))))
+(defun input-state-items (state)
+  "Return the full ordered list of items in STATE."
+  (revappend (input-state-before state) (input-state-after state)))
 
-(defun input-items->display-string (items)
-  "Format ITEMS into the compact display string shown in the Input and Output modals
-   (keeping paste pills collapsed)."
+(defun input-items->string (items &key (expand t))
+  "Serialize ITEMS into a string, either expanding paste pills (EXPAND = T)
+   or keeping their compact display labels (EXPAND = NIL)."
   (with-output-to-string (out)
     (dolist (it items)
       (cond
         ((characterp it) (write-char it out))
-        ((paste-item-p it) (write-string (paste-item-label it) out))))))
+        ((paste-item-p it)
+         (write-string (if expand (paste-item-text it) (paste-item-label it)) out))))))
 
 (defun input-item-display-width (it)
   (cond
@@ -59,13 +55,11 @@
     ((paste-item-p it) (length (paste-item-label it)))
     (t 0)))
 
-(defun input-cursor-column (items cursor-pos)
-  "Visual column offset of CURSOR-POS in ITEMS."
+(defun input-cursor-column (state)
+  "Visual column offset of the cursor in STATE."
   (let ((col 0))
-    (loop for it in items
-          for i from 0 below cursor-pos
-          do (incf col (input-item-display-width it)))
-    col))
+    (dolist (it (input-state-before state) col)
+      (incf col (input-item-display-width it)))))
 
 (defun input-items->spans (items)
   "Convert ITEMS into a list of (text attrs fg) spans for rendering in the input box."
@@ -85,24 +79,42 @@
       (flush-text))
     (nreverse spans)))
 
+(defun input-plain-text-p (state)
+  "Return T when STATE is non-empty and contains only plain characters (no paste pills)."
+  (let ((before (input-state-before state))
+        (after (input-state-after state)))
+    (and (or before after)
+         (every #'characterp before)
+         (every #'characterp after))))
+
 (defun reset-input-completion (state)
   "Clear any active Tab-completion cycling state."
   (setf (input-state-completion-seed state) nil
         (input-state-completion-index state) 0))
 
 (defun set-input-text (state text)
-  "Replace STATE's input items with plain string TEXT and move cursor to the end."
-  (setf (input-state-items state) (coerce text 'list)
-        (input-state-cursor-pos state) (length text)))
+  "Replace STATE's buffer with plain string TEXT and move cursor to the end."
+  (setf (input-state-before state) (nreverse (coerce text 'list))
+        (input-state-after state) nil))
+
+(defun clear-input-state (state)
+  "Reset STATE's buffer, paste counter, and completion cycling state."
+  (setf (input-state-before state) nil
+        (input-state-after state) nil
+        (input-state-next-paste-id state) 1)
+  (reset-input-completion state))
+
+
+;;;; Command Completion & Status Hint
+
 
 (defun input-completion-info (state)
   "Return command-completion metadata plist for STATE's current input, or NIL."
-  (let ((items (input-state-items state)))
-    (when (and items (every #'characterp items))
-      (let ((text (input-items->expanded-string items)))
-        (command-completion-info text
-                                 (input-state-completion-seed state)
-                                 (input-state-completion-index state))))))
+  (when (input-plain-text-p state)
+    (let ((text (input-items->string (input-state-items state) :expand t)))
+      (command-completion-info text
+                               (input-state-completion-seed state)
+                               (input-state-completion-index state)))))
 
 (defun status-command-hint-spans (&optional modals)
   "Return styled (text attrs fg) spans for the Status bar when :input is active
@@ -117,82 +129,70 @@
                 (when info
                   (format-command-hint-spans info))))))))))
 
-(defun stop-current-processing (&optional modals)
-  (bt:with-lock-held (*tui-chat-lock*)
-    (setf *message-queue* nil)
-    (setf *chat-processing* nil))
-  (dolist (sess (workspace-all-sessions))
-    (stop-chat-session sess))
-  (close-active-stream)
-  (clear-live-token-history)
-  (when (and *chat-thread* (bt:thread-alive-p *chat-thread*))
-    (ignore-errors (bt:destroy-thread *chat-thread*)))
-  (setf *chat-thread* nil)
-  (let ((targets (or modals *active-modals*)))
-    (when (listp targets)
-      (dolist (m targets)
-        (when (output-modal-p m)
-          (let ((state (modal-data m)))
-            (when state
-              (bt:with-lock-held (*output-lock*)
-                (setf (output-state-lines state)
-                      (remove-if #'active-reply-line-p (output-state-lines state))))))))))
-  (request-tui-redraw))
+(defun cycle-input-completion (state matches prefix direction
+                               &key name-fn single-fn format-fn seed-plist)
+  "Apply or cycle through completion MATCHES in STATE."
+  (let ((count (length matches))
+        (seed (input-state-completion-seed state)))
+    (when (plusp count)
+      (cond
+        ((= count 1)
+         (reset-input-completion state)
+         (set-input-text state (funcall single-fn (first matches))))
+        (seed
+         (let ((next-idx (mod (+ (input-state-completion-index state) direction) count)))
+           (setf (input-state-completion-index state) next-idx)
+           (set-input-text state (funcall format-fn (nth next-idx matches)))))
+        (t
+         (let* ((exact-first (string-equal prefix (funcall name-fn (first matches))))
+                (start-idx (cond
+                             (exact-first (mod direction count))
+                             ((minusp direction) (1- count))
+                             (t 0))))
+           (setf (input-state-completion-seed state) seed-plist
+                 (input-state-completion-index state) start-idx)
+           (set-input-text state (funcall format-fn (nth start-idx matches)))))))))
 
-(defun on-completion (reply &optional modals output-id)
-  (clear-live-token-history output-id)
-  (commit-modal-reply reply (or modals *active-modals*) :output-id output-id)
-  (refresh-status-modal (or modals *active-modals*)))
+(defun input-tab-complete (modal &optional (direction 1))
+  "Autocomplete (or cycle) slash commands and arguments in MODAL."
+  (let ((state (modal-data modal)))
+    (when (and state (input-plain-text-p state))
+      (let ((info (input-completion-info state)))
+        (when info
+          (let ((matches (getf info :matches))
+                (prefix (or (getf info :prefix) "")))
+            (case (getf info :phase)
+              (:command
+               (let ((leading (or (getf info :leading) "")))
+                 (cycle-input-completion
+                  state matches prefix direction
+                  :name-fn #'command-name
+                  :single-fn (lambda (cmd)
+                               (format nil "~a/~a~:[~; ~]"
+                                       leading
+                                       (command-name cmd)
+                                       (plusp (length (command-args cmd)))))
+                  :format-fn (lambda (cmd)
+                               (format nil "~a/~a" leading (command-name cmd)))
+                  :seed-plist (list :phase :command :leading leading :prefix prefix))))
+              (:arg
+               (let ((head (or (getf info :head) ""))
+                     (cmd (getf info :command))
+                     (arg-index (getf info :arg-index)))
+                 (cycle-input-completion
+                  state matches prefix direction
+                  :name-fn #'identity
+                  :single-fn (lambda (val) (concatenate 'string head val))
+                  :format-fn (lambda (val) (concatenate 'string head val))
+                  :seed-plist (list :phase :arg
+                                    :command-name (command-name cmd)
+                                    :arg-index arg-index
+                                    :prefix prefix
+                                    :head head)))))))))))
 
-(defun on-chat-completion (reply &optional modals output-id)
-  (on-completion reply modals output-id))
 
-(defun slash-command-p (input)
-  (and (plusp (length input))
-       (char= (char input 0) #\/)))
+;;;; Rendering & Editing
 
-(defun eval-slash-function (line modals)
-  (let* ((line-split (remove "" (uiop:split-string (trim-input line) :separator " ")
-                             :test #'string=))
-         (cmd-name (first line-split))
-         (args (cdr line-split))
-         (result nil)
-         (output (with-output-to-string (*standard-output*)
-                   (setf result (apply #'dispatch-command cmd-name modals args)))))
-    (cond
-      ((plusp (length output)) output)
-      (result (format nil "~a" result))
-      (t nil))))
-
-(defun handle-input (input modals &optional display-text)
-  (let ((trimmed (trim-input input))
-        (disp (trim-input (or display-text input)))
-        (target-id (workspace-active-output-id)))
-    (when (plusp (length trimmed))
-      (if (slash-command-p trimmed)
-          (let ((res (eval-slash-function trimmed modals)))
-            (sync-active-session-conversation)
-            (add-modal-output (format nil "> ~a" disp) modals :markdown nil :output-id target-id)
-            (when (and res (not (string= res "")))
-              (add-modal-output (format nil "~a" res) modals :output-id target-id))
-            (refresh-status-modal modals))
-          ;; Normal chat input: display compact pill text in target Output, send full expanded text to model
-          (let ((sess (and target-id (workspace-session-for target-id))))
-            (add-modal-prompt disp modals :output-id target-id)
-            (enqueue-chat-message trimmed
-                                  :session sess
-                                  :on-token (lambda (chunk)
-                                              (append-modal-stream-token chunk nil :output-id target-id))
-                                  :on-tool-call (lambda (name args result)
-                                                  (add-modal-tool-call name args result nil :output-id target-id))
-                                  :on-turn (lambda (turn msgs)
-                                             (declare (ignore turn))
-                                             (set-live-token-history msgs target-id)
-                                             (when (or (null target-id)
-                                                       (eq target-id (workspace-active-output-id)))
-                                               (request-tui-redraw)))
-                                  :on-completion (lambda (reply)
-                                                   (on-completion reply nil target-id))))))))
 
 (defun input-title-string ()
   (let ((count (workspace-output-count)))
@@ -205,194 +205,82 @@
                   count))
         " Input ")))
 
-(defun render-input-window (win state active-p)
-  (when (and win (open-stream-p win))
-    (bt:with-lock-held (*output-lock*)
-      (crt:clear win)
-      (let* ((h (or (crt:height win) 0))
-             (w (or (crt:width win) 0))
-             (color-pair (if active-p '(:cyan :black) '(:white :black)))
-             (border-attr (if active-p '(:bold) '(:dim))))
-        ;; Draw colored outline
-        (draw-box-outline win (input-title-string) color-pair border-attr)
-        ;; Render content inside outline with horizontal scrolling around cursor
-        (cond
-          ((and (>= h 3) (>= w 7))
-           (crt:add-string win "> " :y 1 :x 2)
-           (let* ((items (input-state-items state))
-                  (pos (input-state-cursor-pos state))
-                  (inner-w (- w 6))
-                  (cursor-col (input-cursor-column items pos))
-                  (view-start (max 0 (- cursor-col (max 0 (1- inner-w)))))
-                  (view-end (+ view-start inner-w))
-                  (spans (input-items->spans items))
-                  (col 0))
-             (dolist (span spans)
-               (destructuring-bind (str attrs fg) span
-                 (let* ((span-len (length str))
-                        (span-start col)
-                        (span-end (+ col span-len)))
-                   (when (and (< span-start view-end) (> span-end view-start))
-                     (let* ((clip-s (max 0 (- view-start span-start)))
-                            (clip-e (min span-len (- view-end span-start)))
-                            (visible (subseq str clip-s clip-e))
-                            (screen-x (+ 4 (- (+ span-start clip-s) view-start))))
-                       (when (plusp (length visible))
-                         (crt:add-string win visible
-                                         :y 1 :x screen-x
-                                         :attributes attrs
-                                         :fgcolor fg))))
-                   (incf col span-len))))
-             (when active-p
-               (let ((disp-col (min (max 0 (- cursor-col view-start)) inner-w)))
-                 (crt:move win 1 (+ 4 disp-col))))))
-          ((and (>= h 3) (>= w 4))
-           (crt:add-string win ">" :y 1 :x 2)
+(defun render-input-window (win state active-p &key (title-fn #'input-title-string))
+  (with-modal-frame (win h w)
+    (multiple-value-bind (color-pair border-attr) (modal-border-style active-p)
+      (draw-box-outline win (funcall title-fn) color-pair border-attr)
+      ;; Render content inside outline with horizontal scrolling around cursor
+      (cond
+        ((and (>= h 3) (>= w 7))
+         (crt:add-string win "> " :y 1 :x 2)
+         (let* ((items (input-state-items state))
+                (inner-w (- w 6))
+                (cursor-col (input-cursor-column state))
+                (view-start (max 0 (- cursor-col (max 0 (1- inner-w)))))
+                (view-end (+ view-start inner-w))
+                (visible-spans (slice-spans (input-items->spans items) view-start view-end)))
+           (render-styled-spans win visible-spans 1 4 inner-w)
            (when active-p
-             (crt:move win 1 2)))
-          (active-p
-           (crt:move win 0 0)))
-        (crt:mark-for-refresh win)))))
+             (let ((disp-col (min (max 0 (- cursor-col view-start)) inner-w)))
+               (crt:move win 1 (+ 4 disp-col))))))
+        ((and (>= h 3) (>= w 4))
+         (crt:add-string win ">" :y 1 :x 2)
+         (when active-p
+           (crt:move win 1 2)))
+        (active-p
+         (crt:move win 0 0))))))
 
-(defun insert-items-at (items pos new-items)
-  (append (subseq items 0 pos) new-items (subseq items pos)))
-
-(defun input-submit (modal modals)
+(defun input-submit (modal modals on-submit)
   (let* ((state (modal-data modal))
          (items (input-state-items state))
-         (expanded (input-items->expanded-string items))
-         (display (input-items->display-string items)))
-    (setf (input-state-items state) nil
-          (input-state-cursor-pos state) 0
-          (input-state-next-paste-id state) 1)
-    (reset-input-completion state)
-    (when (plusp (length (trim-input expanded)))
-      (handle-input expanded modals display))))
+         (expanded (input-items->string items :expand t))
+         (display (input-items->string items :expand nil)))
+    (clear-input-state state)
+    (when (and on-submit (plusp (length (trim-input expanded))))
+      (funcall on-submit expanded modals display))))
 
 (defun input-delete-char (modal)
-  (let* ((state (modal-data modal))
-         (items (input-state-items state))
-         (pos (input-state-cursor-pos state)))
+  (let ((state (modal-data modal)))
     (reset-input-completion state)
-    (when (and (plusp pos) items)
-      (setf (input-state-items state)
-            (append (subseq items 0 (1- pos)) (subseq items pos)))
-      (decf (input-state-cursor-pos state)))))
+    (pop (input-state-before state))))
 
 (defun input-move-left (modal)
   (let ((state (modal-data modal)))
     (reset-input-completion state)
-    (when (> (input-state-cursor-pos state) 0)
-      (decf (input-state-cursor-pos state)))))
+    (when (input-state-before state)
+      (push (pop (input-state-before state)) (input-state-after state)))))
 
 (defun input-move-right (modal)
   (let ((state (modal-data modal)))
     (reset-input-completion state)
-    (when (< (input-state-cursor-pos state) (length (input-state-items state)))
-      (incf (input-state-cursor-pos state)))))
+    (when (input-state-after state)
+      (push (pop (input-state-after state)) (input-state-before state)))))
 
 (defun input-insert-char (modal ch)
-  (let* ((state (modal-data modal))
-         (items (input-state-items state))
-         (pos (input-state-cursor-pos state)))
+  (let ((state (modal-data modal)))
     (reset-input-completion state)
-    (setf (input-state-items state) (insert-items-at items pos (list ch)))
-    (incf (input-state-cursor-pos state))))
+    (push ch (input-state-before state))))
 
 (defun input-insert-paste (modal text)
   "Insert bracketed pasted TEXT into MODAL.
    Short single-line pastes insert as plain characters; multi-line or long pastes
    collapse into an atomic PASTE-ITEM pill."
   (when (and text (plusp (length text)))
-    (let* ((state (modal-data modal))
-           (items (input-state-items state))
-           (pos (input-state-cursor-pos state))
-           (multi-line (find #\Newline text)))
+    (let ((state (modal-data modal))
+          (multi-line (find #\Newline text)))
       (reset-input-completion state)
       (if (and (not multi-line) (<= (length text) *paste-collapse-threshold*))
-          (let ((chars (coerce text 'list)))
-            (setf (input-state-items state) (insert-items-at items pos chars))
-            (incf (input-state-cursor-pos state) (length chars)))
+          (loop for ch across text do
+            (push ch (input-state-before state)))
           (let ((pill (make-paste-pill (input-state-next-paste-id state) text)))
             (incf (input-state-next-paste-id state))
-            (setf (input-state-items state) (insert-items-at items pos (list pill)))
-            (incf (input-state-cursor-pos state)))))))
+            (push pill (input-state-before state)))))))
 
-(defun input-tab-complete (modal &optional (direction 1))
-  "Autocomplete (or cycle) slash commands and arguments in MODAL."
-  (let* ((state (modal-data modal))
-         (items (and state (input-state-items state))))
-    (when (and state items (every #'characterp items))
-      (let* ((text (input-items->expanded-string items))
-             (seed (input-state-completion-seed state))
-             (info (command-completion-info text seed (input-state-completion-index state))))
-        (when info
-          (case (getf info :phase)
-            (:command
-             (let* ((matches (getf info :matches))
-                    (count (length matches))
-                    (leading (or (getf info :leading) ""))
-                    (prefix (or (getf info :prefix) "")))
-               (when (plusp count)
-                 (cond
-                   ((= count 1)
-                    (let* ((cmd (first matches))
-                           (has-args (plusp (length (command-args cmd))))
-                           (completed (format nil "~a/~a~:[~; ~]"
-                                              leading (command-name cmd) has-args)))
-                      (reset-input-completion state)
-                      (set-input-text state completed)))
-                   (seed
-                    (let* ((next-idx (mod (+ (input-state-completion-index state) direction) count))
-                           (cmd (nth next-idx matches)))
-                      (setf (input-state-completion-index state) next-idx)
-                      (set-input-text state (format nil "~a/~a" leading (command-name cmd)))))
-                   (t
-                    (let* ((exact-first (string-equal prefix (command-name (first matches))))
-                           (start-idx (cond
-                                        (exact-first (mod direction count))
-                                        ((minusp direction) (1- count))
-                                        (t 0)))
-                           (cmd (nth start-idx matches)))
-                      (setf (input-state-completion-seed state)
-                            (list :phase :command :leading leading :prefix prefix)
-                            (input-state-completion-index state) start-idx)
-                      (set-input-text state (format nil "~a/~a" leading (command-name cmd)))))))))
-            (:arg
-             (let* ((matches (getf info :matches))
-                    (count (length matches))
-                    (head (or (getf info :head) ""))
-                    (prefix (or (getf info :prefix) ""))
-                    (cmd (getf info :command))
-                    (arg-index (getf info :arg-index)))
-               (when (plusp count)
-                 (cond
-                   ((= count 1)
-                    (let ((completed (concatenate 'string head (first matches))))
-                      (reset-input-completion state)
-                      (set-input-text state completed)))
-                   (seed
-                    (let* ((next-idx (mod (+ (input-state-completion-index state) direction) count))
-                           (val (nth next-idx matches)))
-                      (setf (input-state-completion-index state) next-idx)
-                      (set-input-text state (concatenate 'string head val))))
-                   (t
-                    (let* ((exact-first (string-equal prefix (first matches)))
-                           (start-idx (cond
-                                        (exact-first (mod direction count))
-                                        ((minusp direction) (1- count))
-                                        (t 0)))
-                           (val (nth start-idx matches)))
-                      (setf (input-state-completion-seed state)
-                            (list :phase :arg
-                                  :command-name (command-name cmd)
-                                  :arg-index arg-index
-                                  :prefix prefix
-                                  :head head)
-                            (input-state-completion-index state) start-idx)
-                      (set-input-text state (concatenate 'string head val))))))))))))))
 
-(defun set-input-bindings (modal)
+;;;; Bindings & Constructor
+
+
+(defun set-input-bindings (modal &key (on-submit #'handle-input))
   (add-modal-binding modal #\Tab
                      (lambda (m &rest args)
                        (declare (ignore args))
@@ -403,31 +291,16 @@
                        (declare (ignore args))
                        (input-tab-complete m -1))
                      "Cycle previous completion candidate")
-  (add-modal-binding modal #\newline
-                     (lambda (m modals &rest args)
-                       (declare (ignore args))
-                       (input-submit m modals))
-                     "Submit prompt or slash command")
-  (add-modal-binding modal #\return
-                     (lambda (m modals &rest args)
-                       (declare (ignore args))
-                       (input-submit m modals))
-                     "Submit prompt or slash command")
-  (add-modal-binding modal #\Backspace
-                     (lambda (m &rest args)
-                       (declare (ignore args))
-                       (input-delete-char m))
-                     "Delete character or paste pill before cursor")
-  (add-modal-binding modal #\Rubout
-                     (lambda (m &rest args)
-                       (declare (ignore args))
-                       (input-delete-char m))
-                     "Delete character or paste pill before cursor")
-  (add-modal-binding modal :backspace
-                     (lambda (m &rest args)
-                       (declare (ignore args))
-                       (input-delete-char m))
-                     "Delete character or paste pill before cursor")
+  (bind-keys modal (list #\newline #\return)
+             (lambda (m modals &rest args)
+               (declare (ignore args))
+               (input-submit m modals on-submit))
+             "Submit prompt or slash command")
+  (bind-keys modal (list #\Backspace #\Rubout :backspace)
+             (lambda (m &rest args)
+               (declare (ignore args))
+               (input-delete-char m))
+             "Delete character or paste pill before cursor")
   (add-modal-binding modal :left
                      (lambda (m &rest args)
                        (declare (ignore args))
@@ -448,16 +321,6 @@
                        (declare (ignore args))
                        (throw 'modal-action :next-output-target))
                      "Switch input to next output window")
-  (add-modal-binding modal (code-char 14)
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :new-output-window))
-                     "Create new output window")
-  (add-modal-binding modal (code-char 23)
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :cycle-layout))
-                     "Cycle window layout configuration")
   (add-modal-binding modal (code-char 16)
                      (lambda (m &rest args)
                        (declare (ignore args))
@@ -465,28 +328,21 @@
                          (when (and clip (plusp (length clip)))
                            (input-insert-paste m clip))))
                      "Paste from system clipboard")
-  (add-modal-binding modal (list (code-char 24) #\o)
-                     (lambda (&rest args)
-                       (declare (ignore args))
-                       (throw 'modal-action :switch-modal))
-                     "Switch focus to next modal")
   (add-modal-binding modal :escape
                      (lambda (&rest args)
                        (declare (ignore args))
                        (throw 'tui-exit nil))
                      "Exit the TUI"))
 
-(defun create-input-modal (h w &optional (y 0) (x 0))
-  (let* ((win (make-instance 'crt:window
-                             :height h
-                             :width w
-                             :position (list y x)
-                             :enable-function-keys t
-                             :input-blocking *tui-poll-interval-ms*))
+(defun create-input-modal (h w &key (y 0) (x 0)
+                                    (on-submit #'handle-input)
+                                    (title-fn #'input-title-string))
+  (let* ((win (make-modal-window h w :y y :x x))
          (state (make-input-state))
          (modal (make-modal
                  :id :input
                  :window win
+                 :keymap (make-modal-keymap *global-keymap*)
                  :text-p t
                  :activatable-p t
                  :data state
@@ -499,6 +355,6 @@
                                     (st (modal-data m))
                                     (active-p (eq m (current-modal (or modals *active-modals*)))))
                                 (when (and w st)
-                                  (render-input-window w st active-p)))))))
-    (set-input-bindings modal)
+                                  (render-input-window w st active-p :title-fn title-fn)))))))
+    (set-input-bindings modal :on-submit on-submit)
     modal))
