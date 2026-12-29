@@ -14,7 +14,7 @@
   (args "")
   (help ""))
 
-(declaim (ftype function create-help-modal))
+(declaim (ftype function create-list-modal create-help-modal))
 
 (defun find-command (name &optional (commands-ls *commands*))
   (when name
@@ -22,7 +22,8 @@
       (find str commands-ls :key #'command-name :test #'string=))))
 
 (defun register-command (name fn &key (args "") (help "") (commands-ls nil commands-ls-p))
-  "Register a TUI slash command with NAME, handler FN, usage ARGS string, and HELP description."
+  "Register a TUI slash command with NAME, handler FN (called as (FN modals &rest args)),
+   usage ARGS string, and HELP description."
   (let* ((str (string-downcase (string-trim '(#\/ #\Space) (string name))))
          (target-list (if commands-ls-p commands-ls *commands*))
          (existing (find str target-list :key #'command-name :test #'string=))
@@ -38,13 +39,14 @@
             (push cmd *commands*)))
     cmd))
 
-(defun dispatch-command (command &rest args)
+(defun dispatch-command (command modals &rest args)
+  "Look up COMMAND and invoke its handler with MODALS and ARGS."
   (let ((cmd (cond
                ((command-p command) command)
                (t (find-command command)))))
     (if cmd
         (handler-case
-            (apply (command-fn cmd) args)
+            (apply (command-fn cmd) modals args)
           (error (e)
             (format nil "Command error (/~a): ~a" (command-name cmd) e)))
         (format nil "Unknown command: ~a" command))))
@@ -106,6 +108,81 @@
        (parse-int-arg s)))))
 
 
+;;;; Keybind Introspection & Popup
+
+
+(defun format-single-key (key)
+  "Format a single key (character, CRT:KEY, or keyword) into a readable label."
+  (cond
+    ((crt:key-p key)
+     (let* ((name (crt:key-name key))
+            (base (cond
+                    ((eq name :escape) "Esc")
+                    ((keywordp name) (string-capitalize (symbol-name name)))
+                    ((characterp name) (format-single-key name))
+                    (t (format nil "~a" name)))))
+       (format nil "~@[C-~*~]~@[M-~*~]~@[S-~*~]~a"
+               (crt:key-ctrl key)
+               (crt:key-alt key)
+               (crt:key-shift key)
+               base)))
+    ((characterp key)
+     (let ((code (char-code key)))
+       (cond
+         ((or (char= key #\Newline) (char= key #\Return)) "Enter")
+         ((or (char= key #\Backspace) (char= key #\Rubout)) "Backspace")
+         ((char= key #\Tab) "Tab")
+         ((= code 27) "Esc")
+         ((<= 1 code 26)
+          (format nil "C-~a" (code-char (+ (char-code #\a) (1- code)))))
+         (t (string key)))))
+    ((keywordp key)
+     (if (eq key :escape)
+         "Esc"
+         (string-capitalize (symbol-name key))))
+    (t (format nil "~a" key))))
+
+(defun format-key-spec (spec)
+  "Format a single key or key sequence list (e.g. (list (code-char 24) #\\o) -> \"C-x o\")."
+  (if (consp spec)
+      (format nil "~{~a~^ ~}" (mapcar #'format-single-key spec))
+      (format-single-key spec)))
+
+(defun collect-modal-keybind-docs (modal)
+  "Return deduplicated list of (key-label description) pairs for MODAL."
+  (let ((seen nil)
+        (out nil))
+    (dolist (pair (modal-keybind-docs modal))
+      (destructuring-bind (spec desc) pair
+        (let* ((label (format-key-spec spec))
+               (sig (cons label desc)))
+          (unless (member sig seen :test #'equal)
+            (push sig seen)
+            (push (list label desc) out)))))
+    (nreverse out)))
+
+(defun build-keybind-entries (modals)
+  "Build section + keybind entries for the Keybinds popup modal from MODALS."
+  (let ((entries nil))
+    (dolist (m modals)
+      (let ((title (string-capitalize (symbol-name (modal-id m))))
+            (docs (collect-modal-keybind-docs m)))
+        (push (list :section title) entries)
+        (if docs
+            (dolist (d docs)
+              (destructuring-bind (label desc) d
+                (push (list (format nil "  ~a" label) "" desc) entries)))
+            (push (list "  (none)" "" "No keybindings") entries))))
+    (nreverse entries)))
+
+(defun create-keybinds-modal (scr modals)
+  "Create a centered, navigable Keybinds popup modal showing each modal's keybindings."
+  (create-list-modal scr
+                     :id :keybinds
+                     :title " Keybinds "
+                     :entries (build-keybind-entries modals)))
+
+
 ;;;; Default TUI Commands
 
 
@@ -123,66 +200,76 @@
 
   ;; TUI control
   (register-command "help"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (throw 'modal-action (list :push-modal #'create-help-modal)))
                     :args ""
                     :help "Open the interactive help modal")
 
+  (register-command "keybinds"
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
+                      (throw 'modal-action (list :push-modal #'create-keybinds-modal)))
+                    :args ""
+                    :help "Open modal showing keybindings for each modal")
+
   (register-command "clear"
-                    (lambda (&rest args)
+                    (lambda (modals &rest args)
                       (declare (ignore args))
+                      (clear)
+                      (clear-live-token-history)
+                      (when modals (clear-output-modal modals))
                       "Cleared conversation.")
                     :args ""
                     :help "Clear current conversation and output")
 
   (register-command "quit"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (throw 'tui-exit nil))
                     :args ""
                     :help "Exit the TUI")
 
   (register-command "exit"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (throw 'tui-exit nil))
                     :args ""
                     :help "Exit the TUI")
 
   ;; Models
   (register-command "model"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (model))
                     :args ""
                     :help "Show the currently active model")
 
   (register-command "set-model"
-                    (lambda (&optional name &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional name &rest rest)
+                      (declare (ignore modals rest))
                       (unless name (error "Usage: /set-model <name>"))
                       (set-model name))
                     :args "<name>"
                     :help "Switch the active model")
 
   (register-command "available-models"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (format nil "~{~a~^, ~}" (available-models)))
                     :args ""
                     :help "List all available models")
 
   (register-command "subagent-model"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (subagent-model))
                     :args ""
                     :help "Show the active subagent model")
 
   (register-command "set-subagent-model"
-                    (lambda (&optional name &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional name &rest rest)
+                      (declare (ignore modals rest))
                       (unless name (error "Usage: /set-subagent-model <name>"))
                       (set-subagent-model name))
                     :args "<name>"
@@ -190,68 +277,70 @@
 
   ;; Loops
   (register-command "current-loop"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (current-loop))
                     :args ""
                     :help "Show the active agent loop")
 
   (register-command "set-loop"
-                    (lambda (&optional loop-name &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional loop-name &rest rest)
+                      (declare (ignore modals rest))
                       (unless loop-name (error "Usage: /set-loop <loop>"))
                       (set-loop (parse-keyword-arg loop-name)))
                     :args "<loop>"
                     :help "Switch agent loop (standard, little-coder, apprentice)")
 
   (register-command "available-loops"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (format nil "~{~(~a~)~^, ~}" (available-loops)))
                     :args ""
                     :help "List all available agent loops")
 
   ;; Conversations
   (register-command "save-chat"
-                    (lambda (&optional name &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional name &rest rest)
+                      (declare (ignore modals rest))
                       (if name (save-chat name) (save-chat)))
                     :args "[name]"
                     :help "Save the current conversation")
 
   (register-command "load-chat"
-                    (lambda (&optional id &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional id &rest rest)
+                      (declare (ignore modals rest))
                       (unless id (error "Usage: /load-chat <id>"))
                       (load-chat id))
                     :args "<id>"
                     :help "Load a saved conversation by id")
 
   (register-command "list-chats"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (list-chats)
                       nil)
                     :args ""
                     :help "List saved conversations")
 
   (register-command "delete-chat"
-                    (lambda (&optional id &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional id &rest rest)
+                      (declare (ignore modals rest))
                       (unless id (error "Usage: /delete-chat <id>"))
                       (delete-chat id))
                     :args "<id>"
                     :help "Delete a saved conversation by id")
 
   (register-command "show-turns"
-                    (lambda (&rest specs)
+                    (lambda (modals &rest specs)
+                      (declare (ignore modals))
                       (apply #'show-turns (mapcar #'parse-turn-spec-arg specs))
                       nil)
                     :args "[idx|lo-hi ...]"
                     :help "Display turns in the current conversation")
 
   (register-command "drop-turns"
-                    (lambda (&rest specs)
+                    (lambda (modals &rest specs)
+                      (declare (ignore modals))
                       (unless specs (error "Usage: /drop-turns <idx|lo-hi ...>"))
                       (apply #'drop-turns (mapcar #'parse-turn-spec-arg specs))
                       (format nil "Dropped turns (~d remaining)." (length *chat-history*)))
@@ -259,8 +348,8 @@
                     :help "Remove turns from the current conversation")
 
   (register-command "set-preview-limit"
-                    (lambda (&optional val &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional val &rest rest)
+                      (declare (ignore modals rest))
                       (unless val (error "Usage: /set-preview-limit <chars>"))
                       (set-preview-limit (parse-int-arg val)))
                     :args "<chars>"
@@ -268,63 +357,63 @@
 
   ;; Permissions & Anchors
   (register-command "allowed-dirs"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (let ((dirs (allowed-dirs)))
                         (if dirs (format nil "~{~a~^~%~}" dirs) "(none)")))
                     :args ""
                     :help "List directories tools are allowed to access")
 
   (register-command "add-allowed-dir"
-                    (lambda (&optional dir &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional dir &rest rest)
+                      (declare (ignore modals rest))
                       (unless dir (error "Usage: /add-allowed-dir <dir>"))
                       (add-allowed-dir dir))
                     :args "<dir>"
                     :help "Allow tool access to a directory")
 
   (register-command "clear-allowed-dirs"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (clear-allowed-dirs)
                       "Cleared allowed directories.")
                     :args ""
                     :help "Clear all allowed directories")
 
   (register-command "set-anchor-dir"
-                    (lambda (&optional dir &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional dir &rest rest)
+                      (declare (ignore modals rest))
                       (unless dir (error "Usage: /set-anchor-dir <dir>"))
                       (set-anchor-dir dir))
                     :args "<dir>"
                     :help "Set project anchor dir and load its preset/env/scratch")
 
   (register-command "anchors"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (let ((as (anchors)))
                         (if as (format nil "~{~a~^, ~}" as) "(none)")))
                     :args ""
                     :help "Show currently enabled anchors")
 
   (register-command "available-anchors"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (format nil "~{~a~^, ~}" (available-anchors)))
                     :args ""
                     :help "List all available anchors")
 
   (register-command "add-anchor"
-                    (lambda (&optional name &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional name &rest rest)
+                      (declare (ignore modals rest))
                       (unless name (error "Usage: /add-anchor <name>"))
                       (add-anchor name))
                     :args "<name>"
                     :help "Enable an anchor for the current session")
 
   (register-command "clear-anchors"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (clear-anchors)
                       "Cleared anchors.")
                     :args ""
@@ -332,32 +421,32 @@
 
   ;; Options & Tools
   (register-command "options"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (let ((opts (options)))
                         (if opts (format nil "~s" opts) "(none)")))
                     :args ""
                     :help "Show active model options")
 
   (register-command "add-option"
-                    (lambda (&optional key val &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional key val &rest rest)
+                      (declare (ignore modals rest))
                       (unless (and key val) (error "Usage: /add-option <key> <val>"))
                       (add-option (parse-keyword-arg key) (parse-lisp-value-arg val)))
                     :args "<key> <val>"
                     :help "Set a model option (e.g. temperature 0.5)")
 
   (register-command "clear-options"
-                    (lambda (&rest args)
-                      (declare (ignore args))
+                    (lambda (modals &rest args)
+                      (declare (ignore modals args))
                       (clear-options)
                       "Cleared options.")
                     :args ""
                     :help "Clear all active model options")
 
   (register-command "toggle-tool-calls"
-                    (lambda (&optional state &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional state &rest rest)
+                      (declare (ignore modals rest))
                       (if state
                           (toggle-tool-calls (parse-bool-arg state))
                           (toggle-tool-calls)))
@@ -366,22 +455,22 @@
 
   ;; Presets, Environment & Scratch
   (register-command "save-preset"
-                    (lambda (&optional level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional level &rest rest)
+                      (declare (ignore modals rest))
                       (save-preset (parse-keyword-arg level :anchor)))
                     :args "[anchor|global]"
                     :help "Save current settings to a preset")
 
   (register-command "load-preset"
-                    (lambda (&optional level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional level &rest rest)
+                      (declare (ignore modals rest))
                       (load-preset (parse-keyword-arg level :anchor)))
                     :args "[anchor|global]"
                     :help "Load settings from a preset")
 
   (register-command "edit-preset"
-                    (lambda (&optional key val level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional key val level &rest rest)
+                      (declare (ignore modals rest))
                       (unless (and key val) (error "Usage: /edit-preset <key> <val> [anchor|global]"))
                       (edit-preset (parse-keyword-arg key)
                                    (parse-lisp-value-arg val)
@@ -390,47 +479,47 @@
                     :help "Update one key in a preset file")
 
   (register-command "list-preset"
-                    (lambda (&optional level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional level &rest rest)
+                      (declare (ignore modals rest))
                       (list-preset (parse-keyword-arg level :anchor))
                       nil)
                     :args "[anchor|global]"
                     :help "Display saved preset settings")
 
   (register-command "set-env"
-                    (lambda (&optional key val level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional key val level &rest rest)
+                      (declare (ignore modals rest))
                       (unless key (error "Usage: /set-env <key> <val> [anchor|global]"))
                       (set-env key val (parse-keyword-arg level :anchor)))
                     :args "<key> <val> [level]"
                     :help "Set and persist an environment variable")
 
   (register-command "edit-env"
-                    (lambda (&optional key val level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional key val level &rest rest)
+                      (declare (ignore modals rest))
                       (unless key (error "Usage: /edit-env <key> <val> [anchor|global]"))
                       (edit-env key val (parse-keyword-arg level :anchor)))
                     :args "<key> <val> [level]"
                     :help "Edit or remove a persisted environment variable")
 
   (register-command "load-env"
-                    (lambda (&optional level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional level &rest rest)
+                      (declare (ignore modals rest))
                       (load-env (parse-keyword-arg level :anchor)))
                     :args "[anchor|global]"
                     :help "Load persisted environment variables")
 
   (register-command "list-env"
-                    (lambda (&optional level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional level &rest rest)
+                      (declare (ignore modals rest))
                       (list-env (parse-keyword-arg level :anchor))
                       nil)
                     :args "[anchor|global]"
                     :help "Display persisted environment variables")
 
   (register-command "compile-scratch"
-                    (lambda (&optional level &rest rest)
-                      (declare (ignore rest))
+                    (lambda (modals &optional level &rest rest)
+                      (declare (ignore modals rest))
                       (or (compile-scratch (parse-keyword-arg level :anchor))
                           "No scratch file found."))
                     :args "[anchor|global]"

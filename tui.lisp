@@ -67,15 +67,19 @@
   id
   window
   (keymap (make-modal-keymap))
+  (keybind-docs nil)
   (text-p nil)
   (activatable-p t)
   data
   render-fn
   geometry-fn)
 
-(defun add-modal-binding (modal keybind fn)
+(defun add-modal-binding (modal keybind fn &optional (description ""))
   (let ((keymap (modal-keymap modal)))
-    (crt:bind keymap keybind fn)))
+    (crt:bind keymap keybind fn)
+    (setf (modal-keybind-docs modal)
+          (append (modal-keybind-docs modal)
+                  (list (list keybind (or description "")))))))
 
 (defun find-modal (id modals)
   (find id modals :key #'modal-id))
@@ -225,7 +229,7 @@
                        ((eq action :switch-modal)
                         (setf modals (cycle-modal modals)))
                        ((and (consp action) (eq (car action) :push-modal))
-                        (let ((new-modal (funcall (second action) scr)))
+                        (let ((new-modal (funcall (second action) scr modals)))
                           (when (and new-modal (not (find-modal (modal-id new-modal) modals)))
                             (setf modals (push-modal new-modal modals)))))
                        ((consp action)
