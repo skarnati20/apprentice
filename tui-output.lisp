@@ -630,7 +630,7 @@
                (output-state-scroll-offset state) (- max-top top)))))))
 
 (defun render-output-window (win state active-p &key (label "Output") targeted-p)
-  (when win
+  (when (and win (open-stream-p win))
     (bt:with-lock-held (*output-lock*)
       (crt:clear win)
       (let* ((h (or (crt:height win) 0))
@@ -675,24 +675,28 @@
                           border-attr)
         (draw-output-scrollbar win track-h inner-h w (output-state-view-top state) n)
         ;; Leave terminal cursor on active buffer position when Output is focused
-        (when (and active-p (plusp inner-h) (plusp inner-w))
-          (let* ((cur-y (if (plusp n)
-                            (+ 1 (- (output-state-cursor-row state) (output-state-view-top state)))
-                            1))
-                 (cur-x (+ 2 (min (output-state-cursor-col state) (max 0 (1- inner-w))))))
-            (when (<= 1 cur-y inner-h)
-              (crt:move win cur-y cur-x))))
-        (crt:refresh win)))))
+        (cond
+          ((and active-p (plusp inner-h) (plusp inner-w))
+           (let* ((cur-y (if (plusp n)
+                             (+ 1 (- (output-state-cursor-row state) (output-state-view-top state)))
+                             1))
+                  (cur-x (+ 2 (min (output-state-cursor-col state) (max 0 (1- inner-w))))))
+             (when (<= 1 cur-y inner-h)
+               (crt:move win cur-y cur-x))))
+          (active-p
+           (crt:move win 0 0)))
+        (crt:mark-for-refresh win)))))
 
 (defun render-output-modal-if-visible (out-modal modals)
   "Render OUT-MODAL when it has a window and is currently visible in the active layout."
   (when (and out-modal (modal-window out-modal) (modal-data out-modal)
              (output-modal-visible-p out-modal))
-    (render-output-window (modal-window out-modal)
-                          (modal-data out-modal)
-                          (eq out-modal (current-modal modals))
-                          :label (output-modal-label out-modal)
-                          :targeted-p (output-modal-targeted-p out-modal))))
+    (let ((modal-list (or modals *active-modals*)))
+      (render-output-window (modal-window out-modal)
+                            (modal-data out-modal)
+                            (eq out-modal (current-modal modal-list))
+                            :label (output-modal-label out-modal)
+                            :targeted-p (output-modal-targeted-p out-modal)))))
 
 
 ;;;; Output Buffer Mutations
@@ -718,7 +722,7 @@
               (unless (output-state-mark-row state)
                 (setf (output-state-follow-p state) t
                       (output-state-scroll-offset state) 0)))))
-        (render-output-modal-if-visible out-modal modals)))))
+        (request-tui-redraw)))))
 
 (defun append-modal-stream-token (chunk modals &key output-id)
   "Appends streamed CHUNK to the active :streaming line (replacing [Thinking...] on first token),
@@ -770,8 +774,9 @@
                     (dolist (line (output-state-lines state))
                       (when (and (not patched) (streaming-line-p line))
                         (setf patched t
-                              (third line) parsed)))))
-                (render-output-modal-if-visible out-modal modals)))))))))
+                              (third line) parsed)))))))
+            (when should-render
+              (request-tui-redraw))))))))
 
 (defun add-modal-tool-call (name args result modals &key output-id)
   "Inserts a (:tool-call name args result) line before [Thinking...] in the target output modal.
@@ -807,7 +812,7 @@
             (unless (output-state-mark-row state)
               (setf (output-state-follow-p state) t
                     (output-state-scroll-offset state) 0))))
-        (render-output-modal-if-visible out-modal modals)))))
+        (request-tui-redraw)))))
 
 (defun commit-modal-reply (reply modals &key output-id)
   "Finalizes the active [Thinking...] or :streaming line into permanent markdown spans
@@ -825,7 +830,7 @@
             (unless (output-state-mark-row state)
               (setf (output-state-follow-p state) t
                     (output-state-scroll-offset state) 0))))
-        (render-output-modal-if-visible out-modal modals)))))
+        (request-tui-redraw)))))
 
 (defun add-modal-output (text modals &key (markdown t) output-id)
   (let ((out-modal (resolve-output-modal modals output-id)))
@@ -842,7 +847,7 @@
             (unless (output-state-mark-row state)
               (setf (output-state-follow-p state) t
                     (output-state-scroll-offset state) 0))))
-        (render-output-modal-if-visible out-modal modals)))))
+        (request-tui-redraw)))))
 
 (defun clear-output-modal (modals &key output-id)
   (let ((out-modal (resolve-output-modal modals output-id)))
@@ -859,7 +864,7 @@
                   (output-state-mark-row state) nil
                   (output-state-mark-col state) nil
                   (output-state-copy-notice state) nil)))
-        (render-output-modal-if-visible out-modal modals)))))
+        (request-tui-redraw)))))
 
 
 ;;;; Output Buffer Navigation & Copy Mode
@@ -867,6 +872,7 @@
 
 (defun output-move-vertical (modal modals delta)
   "Move the buffer cursor vertically by DELTA lines, scrolling the viewport as needed."
+  (declare (ignore modals))
   (let* ((state (modal-data modal))
          (win (modal-window modal)))
     (when state
@@ -883,11 +889,11 @@
             (let ((next-row (min max-row (max 0 (+ (output-state-cursor-row state) delta)))))
               (setf (output-state-cursor-row state) next-row
                     (output-state-follow-p state) (and (= next-row max-row)
-                                                       (null (output-state-mark-row state))))))))
-      (render-output-modal-if-visible modal modals))))
+                                                       (null (output-state-mark-row state)))))))))))
 
 (defun output-move-horizontal (modal modals delta)
   "Move the buffer cursor horizontally by DELTA columns within the current line."
+  (declare (ignore modals))
   (let* ((state (modal-data modal))
          (win (modal-window modal)))
     (when state
@@ -900,11 +906,11 @@
                    (line-len (length (display-line->plain-text (nth row lines))))
                    (next-col (min line-len (max 0 (+ (output-state-cursor-col state) delta)))))
               (setf (output-state-cursor-row state) row
-                    (output-state-cursor-col state) next-col)))))
-      (render-output-modal-if-visible modal modals))))
+                    (output-state-cursor-col state) next-col))))))))
 
 (defun output-toggle-mark (modal modals)
   "Start copy selection at the current cursor position, or cancel if already active (Space)."
+  (declare (ignore modals))
   (let* ((state (modal-data modal))
          (win (modal-window modal)))
     (when state
@@ -922,21 +928,21 @@
                (setf (output-state-follow-p state) nil
                      (output-state-cursor-row state) row
                      (output-state-mark-row state) row
-                     (output-state-mark-col state) (output-state-cursor-col state)))))))
-      (render-output-modal-if-visible modal modals))))
+                     (output-state-mark-col state) (output-state-cursor-col state))))))))))
 
 (defun output-cancel-mark (modal modals)
   "Cancel any active copy selection."
+  (declare (ignore modals))
   (let ((state (modal-data modal)))
     (when state
       (bt:with-lock-held (*output-lock*)
         (setf (output-state-mark-row state) nil
               (output-state-mark-col state) nil
-              (output-state-copy-notice state) nil))
-      (render-output-modal-if-visible modal modals))))
+              (output-state-copy-notice state) nil)))))
 
 (defun output-copy-selection (modal modals)
   "Copy the active selection (or current line if no mark is set) to the system clipboard."
+  (declare (ignore modals))
   (let* ((state (modal-data modal))
          (win (modal-window modal))
          (text nil)
@@ -965,8 +971,7 @@
             (setf (output-state-copy-notice state)
                   (if ok
                       (format nil "Copied ~d line~:p (~d chars)" line-count (length text))
-                      "Clipboard copy failed")))))
-      (render-output-modal-if-visible modal modals))))
+                      "Clipboard copy failed"))))))))
 
 (defun scroll-output-up (modal modals &optional (n 1))
   (output-move-vertical modal modals (- n)))
@@ -1072,7 +1077,7 @@
                              :position (list y x)
                              :enable-function-keys t
                              :enable-scrolling nil
-                             :input-blocking t))
+                             :input-blocking *tui-poll-interval-ms*))
          (state (make-output-state))
          (modal (make-modal
                  :id id

@@ -67,9 +67,8 @@
           (help-state-scroll-offset state) off)))
 
 (defun render-help-window (win state active-p)
-  (when win
+  (when (and win (open-stream-p win))
     (bt:with-lock-held (*output-lock*)
-      (crt:touch win)
       (crt:clear win)
       (let* ((h (or (crt:height win) 0))
              (w (or (crt:width win) 0))
@@ -182,15 +181,14 @@
                             :fgcolor :white)))
         ;; Draw outline last so borders/corners remain crisp
         (draw-box-outline win (help-state-title state) color-pair border-attr)
-        (crt:refresh win)))))
+        (crt:mark-for-refresh win)))))
 
 (defun help-move-selection (modal delta)
   (let ((state (modal-data modal))
         (win (modal-window modal)))
     (when (and state win)
       (incf (help-state-selected state) delta)
-      (help-clamp-selection state win)
-      (render-help-window win state t))))
+      (help-clamp-selection state win))))
 
 (defun list-modal-select (modal modals)
   "Invoke ON-SELECT on the currently highlighted entry.
@@ -289,7 +287,7 @@
                                  :position (list y x)
                                  :enable-function-keys t
                                  :enable-scrolling nil
-                                 :input-blocking t))
+                                 :input-blocking *tui-poll-interval-ms*))
              (state (make-help-state :title title
                                      :entries entries
                                      :selected (or initial-selected 0)
@@ -307,7 +305,7 @@
                                   (declare (ignore s))
                                   (let ((w (modal-window m))
                                         (st (modal-data m))
-                                        (active-p (eq m (current-modal modals))))
+                                        (active-p (eq m (current-modal (or modals *active-modals*)))))
                                     (when (and w st)
                                       (render-help-window w st active-p)))))))
         (help-clamp-selection state win)

@@ -32,10 +32,12 @@
   "Return the turn history to display in the status bar for the active output pane."
   (let* ((active-id (workspace-active-output-id))
          (sess (and active-id *tui-workspace*
-                    (gethash active-id (tui-workspace-sessions *tui-workspace*)))))
+                    (gethash active-id (tui-workspace-sessions *tui-workspace*))))
+         (live (when sess
+                 (bt:with-lock-held ((chat-session-lock sess))
+                   (chat-session-live-token-history sess)))))
     (cond
-      ((and sess (chat-session-live-token-history sess))
-       (chat-session-live-token-history sess))
+      (live live)
       ((and sess (chat-session-conversation sess))
        (conversation-chat-history (chat-session-conversation sess)))
       (*live-token-history* *live-token-history*)
@@ -123,7 +125,7 @@
                 (incf col clen)))))))))
 
 (defun render-status-window (win active-p &optional modals)
-  (when win
+  (when (and win (open-stream-p win))
     (bt:with-lock-held (*output-lock*)
       (crt:clear win)
       (let* ((h (or (crt:height win) 0))
@@ -134,8 +136,8 @@
         (draw-box-outline win " Status " color-pair border-attr)
         ;; Render left status (or active command completion hint) and right-aligned tokens
         (when (and (>= h 3) (>= w 5))
-          (let* ((hint-spans (when (and modals (fboundp 'status-command-hint-spans))
-                               (status-command-hint-spans modals)))
+          (let* ((hint-spans (when (fboundp 'status-command-hint-spans)
+                               (status-command-hint-spans (or modals *active-modals*))))
                  (right-str (status-token-string))
                  (inner-w (- w 4))
                  (right-len (length right-str)))
@@ -153,16 +155,12 @@
                   (crt:add-string win right-str :y 1 :x right-x))
                 (let ((disp-right (subseq right-str 0 inner-w)))
                   (crt:add-string win disp-right :y 1 :x 2)))))
-        (crt:refresh win)))))
+        (crt:mark-for-refresh win)))))
 
-(defun refresh-status-modal (modals)
-  "Re-render the :status modal in MODALS if present."
-  (when (listp modals)
-    (let ((st-modal (find-modal :status modals)))
-      (when (and st-modal (modal-window st-modal))
-        (render-status-window (modal-window st-modal)
-                              (eq st-modal (current-modal modals))
-                              modals)))))
+(defun refresh-status-modal (&optional modals)
+  "Signal that status needs to be refreshed on the next frame."
+  (declare (ignore modals))
+  (request-tui-redraw))
 
 (defun create-status-modal (h w &optional (y 0) (x 0))
   (let* ((win (make-instance 'crt:window
@@ -170,7 +168,7 @@
                              :width w
                              :position (list y x)
                              :enable-function-keys t
-                             :input-blocking t))
+                             :input-blocking *tui-poll-interval-ms*))
          (modal (make-modal
                  :id :status
                  :window win
@@ -180,7 +178,7 @@
                  :render-fn (lambda (m scr &optional modals)
                               (declare (ignore scr))
                               (let ((w (modal-window m))
-                                    (active-p (eq m (current-modal modals))))
+                                    (active-p (eq m (current-modal (or modals *active-modals*)))))
                                 (when w
                                   (render-status-window w active-p modals)))))))
     modal))

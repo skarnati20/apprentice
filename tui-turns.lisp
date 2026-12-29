@@ -102,9 +102,8 @@
     (max 1 (- h 4))))
 
 (defun render-turn-detail-window (win state active-p)
-  (when win
+  (when (and win (open-stream-p win))
     (bt:with-lock-held (*output-lock*)
-      (crt:touch win)
       (crt:clear win)
       (let* ((h (or (crt:height win) 0))
              (w (or (crt:width win) 0))
@@ -146,7 +145,7 @@
                             :fgcolor :white)))
         (let ((title (format nil " Turn #~d " (turn-detail-state-index state))))
           (draw-box-outline win title color-pair border-attr))
-        (crt:refresh win)))))
+        (crt:mark-for-refresh win)))))
 
 (defun turn-detail-scroll (modal delta)
   (let ((state (modal-data modal))
@@ -154,8 +153,7 @@
     (when (and state win)
       (incf (turn-detail-state-scroll-offset state) delta)
       (when (< (turn-detail-state-scroll-offset state) 0)
-        (setf (turn-detail-state-scroll-offset state) 0))
-      (render-turn-detail-window win state t))))
+        (setf (turn-detail-state-scroll-offset state) 0)))))
 
 (defun set-turn-detail-bindings (modal)
   (add-modal-binding modal :up
@@ -215,7 +213,7 @@
                                  :position (list y x)
                                  :enable-function-keys t
                                  :enable-scrolling nil
-                                 :input-blocking t))
+                                 :input-blocking *tui-poll-interval-ms*))
              (state (make-turn-detail-state :index idx :turn turn))
              (modal (make-modal
                      :id :turn-detail
@@ -228,7 +226,7 @@
                                   (declare (ignore s))
                                   (let ((w (modal-window m))
                                         (st (modal-data m))
-                                        (active-p (eq m (current-modal modals))))
+                                        (active-p (eq m (current-modal (or modals *active-modals*)))))
                                     (when (and w st)
                                       (render-turn-detail-window w st active-p)))))))
         (set-turn-detail-bindings modal)

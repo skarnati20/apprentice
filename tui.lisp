@@ -7,6 +7,20 @@
 
 
 (defvar *output-lock* (bt:make-lock "tui-output-lock"))
+(defvar *tui-redraw-lock* (bt:make-lock "tui-redraw-lock"))
+(defvar *tui-needs-redraw* nil)
+(defvar *active-modals* nil)
+(defparameter *tui-poll-interval-ms* 25
+  "Input polling timeout in milliseconds used by the main TUI event loop.")
+
+(defun request-tui-redraw ()
+  (bt:with-lock-held (*tui-redraw-lock*)
+    (setf *tui-needs-redraw* t)))
+
+(defun consume-tui-redraw ()
+  (bt:with-lock-held (*tui-redraw-lock*)
+    (prog1 *tui-needs-redraw*
+      (setf *tui-needs-redraw* nil))))
 
 (declaim (ftype function
                 make-input-state
@@ -217,19 +231,20 @@
       (let ((sess (workspace-session-for active-id)))
         (setf (chat-session-conversation sess) *conversation*)))))
 
-(defun resolve-output-modal (modals &optional output-id)
-  "Find the target output modal in MODALS: explicit OUTPUT-ID, else active output pane, else any output."
-  (cond
-    ((modal-p modals)
-     (when (output-modal-p modals) modals))
-    ((not (listp modals)) nil)
-    (output-id
-     (find-modal output-id modals))
-    (t
-     (let ((active-id (workspace-active-output-id)))
-       (or (and active-id (find-modal active-id modals))
-           (find-modal :output modals)
-           (find-if #'output-modal-p modals))))))
+(defun resolve-output-modal (&optional modals output-id)
+  "Find the target output modal in MODALS (or *active-modals*): explicit OUTPUT-ID, else active output pane, else any output."
+  (let ((modal-list (or modals *active-modals*)))
+    (cond
+      ((modal-p modal-list)
+       (when (output-modal-p modal-list) modal-list))
+      ((not (listp modal-list)) nil)
+      (output-id
+       (find-modal output-id modal-list))
+      (t
+       (let ((active-id (workspace-active-output-id)))
+         (or (and active-id (find-modal active-id modal-list))
+             (find-modal :output modal-list)
+             (find-if #'output-modal-p modal-list)))))))
 
 (defun output-modal-visible-p (modal)
   "Return T if output MODAL should currently be rendered on screen."
@@ -380,13 +395,10 @@
   (let ((sh (max 1 (or (crt:height scr) 1)))
         (sw (max 1 (or (crt:width scr) 1))))
     (bt:with-lock-held (*output-lock*)
-      (crt:clear scr :redraw t)
-      (crt:mark-for-refresh scr)
-      (ignore-errors (crt:refresh scr))
       (dolist (modal modals)
         (let ((win (modal-window modal))
               (gfn (modal-geometry-fn modal)))
-          (when (and win gfn)
+          (when (and win gfn (open-stream-p win))
             (destructuring-bind (y x h w) (funcall gfn sh sw)
               (resize-window-safely win y x h w)
               (when (modal-visible-p modal)
@@ -394,15 +406,23 @@
 
 (defun redraw-modals (scr modals)
   (let ((active (current-modal modals)))
-    ;; Render inactive visible modals first
-    (dolist (modal modals)
+    ;; Render inactive visible modals from bottom to top so popups stay on top
+    (dolist (modal (reverse modals))
       (when (and (modal-render-fn modal)
                  (not (eq modal active))
                  (modal-visible-p modal))
         (funcall (modal-render-fn modal) modal scr modals)))
     ;; Render active modal last so curses leaves cursor in active window
     (when (and active (modal-render-fn active) (modal-visible-p active))
-      (funcall (modal-render-fn active) active scr modals))))
+      (funcall (modal-render-fn active) active scr modals))
+    ;; Show cursor only if the active modal is an editing/text pane
+    (when (and scr (fboundp 'crt:cursor-visible-p))
+      (let ((want-visible (if (and active (modal-text-p active)) t nil)))
+        (ignore-errors
+          (unless (eq (crt:cursor-visible-p scr) want-visible)
+            (setf (crt:cursor-visible-p scr) want-visible)))))
+    ;; Atomically flush all marked updates to the screen
+    (ignore-errors (crt:refresh-marked))))
 
 
 (defun insert-output-modal (new-modal modals)
@@ -460,9 +480,18 @@
             (ignore-errors (close (modal-window target-modal))))
           (let ((updated (remove target-modal modals)))
             (activate-output-target next-id updated)
-            (when (and (not (member (current-modal updated) updated))
-                       (find-modal :input updated))
-              (setf updated (switch-modal-to :input updated)))
+            (let ((cur (current-modal updated)))
+              (when (or (null cur)
+                        (not (modal-activatable-p cur))
+                        (not (modal-visible-p cur)))
+                (if (find-modal :input updated)
+                    (setf updated (switch-modal-to :input updated))
+                    (let ((first-act (find-if (lambda (m)
+                                                (and (modal-activatable-p m)
+                                                     (modal-visible-p m)))
+                                              updated)))
+                      (when first-act
+                        (setf updated (switch-modal-to (modal-id first-act) updated)))))))
             (resize-modals scr updated)
             updated)))))
 
@@ -522,31 +551,37 @@
 (defun read-bracketed-paste (win)
   "Read characters from WIN until :paste-end arrives, normalizing CR/CRLF to LF."
   (with-output-to-string (out)
-    (let ((prev-cr nil))
-      (loop for ev = (crt:get-wide-event win)
-            while ev
-            for k = (if (typep ev 'crt:event) (crt:event-key ev) ev)
-            until (key-named-p k :paste-end)
-            do (cond
-                 ((characterp k)
-                  (cond
-                    ((char= k #\Return)
-                     (write-char #\Newline out)
-                     (setf prev-cr t))
-                    ((char= k #\Newline)
-                     (unless prev-cr
-                       (write-char #\Newline out))
-                     (setf prev-cr nil))
-                    ((or (graphic-char-p k) (char= k #\Tab))
-                     (write-char k out)
-                     (setf prev-cr nil))
-                    (t
-                     (setf prev-cr nil))))
-                 ((or (key-named-p k :enter) (key-named-p k :return))
-                  (write-char #\Newline out)
-                  (setf prev-cr nil))
-                 (t
-                  (setf prev-cr nil)))))))
+    (let ((prev-cr nil)
+          (orig-blocking (ignore-errors (crt:input-blocking win))))
+      (unwind-protect
+          (progn
+            (ignore-errors (setf (crt:input-blocking win) t))
+            (loop for ev = (crt:get-wide-event win)
+                  for k = (and ev (if (typep ev 'crt:event) (crt:event-key ev) ev))
+                  while k
+                  until (key-named-p k :paste-end)
+                  do (cond
+                       ((characterp k)
+                        (cond
+                          ((char= k #\Return)
+                           (write-char #\Newline out)
+                           (setf prev-cr t))
+                          ((char= k #\Newline)
+                           (unless prev-cr
+                             (write-char #\Newline out))
+                           (setf prev-cr nil))
+                          ((or (graphic-char-p k) (char= k #\Tab))
+                           (write-char k out)
+                           (setf prev-cr nil))
+                          (t
+                           (setf prev-cr nil))))
+                       ((or (key-named-p k :enter) (key-named-p k :return))
+                        (write-char #\Newline out)
+                        (setf prev-cr nil))
+                       (t
+                        (setf prev-cr nil)))))
+        (ignore-errors
+          (setf (crt:input-blocking win) (or orig-blocking *tui-poll-interval-ms*)))))))
 
 (defun find-handler-for-key (keymap key)
   (let* ((target-map (or *pending-keymap* keymap))
@@ -566,33 +601,44 @@
        nil))))
 
 (defun dispatch-event (scr active modals)
+  "Poll for a single input event on ACTIVE's window and dispatch it.
+   Returns (values action handled-p) where HANDLED-P is T when an event was processed."
   (let* ((win (modal-window active))
-         (ev (crt:get-wide-event (or win scr))))
-    (when ev
-      (let ((key (if (typep ev 'crt:event) (crt:event-key ev) ev)))
-        (when key
+         (target-win (if (and win (open-stream-p win)) win scr)))
+    (unless (numberp (crt:input-blocking target-win))
+      (setf (crt:input-blocking target-win) *tui-poll-interval-ms*))
+    (let* ((ev (crt:get-wide-event target-win))
+           (key (and ev (if (typep ev 'crt:event) (crt:event-key ev) ev))))
+      (if (null key)
+          (values nil nil)
           (cond
             ((resize-key-p key)
-             (resize-modals scr modals))
+             (resize-modals scr modals)
+             (values nil t))
             ((key-named-p key :paste-start)
-             (let ((pasted (read-bracketed-paste (or win scr))))
+             (let ((pasted (read-bracketed-paste target-win)))
                (when (and (eq (modal-id active) :input)
                           (plusp (length pasted)))
-                 (input-insert-paste active pasted))))
+                 (input-insert-paste active pasted)))
+             (values nil t))
             (t
              (let ((handler (find-handler-for-key (modal-keymap active) key)))
                (cond
                  ((eq handler :prefix)
-                  nil)
+                  (values nil nil))
                  (handler
-                  (funcall handler active modals))
+                  (values (funcall handler active modals) t))
                  ((and (eq (modal-id active) :input)
                        (characterp key)
                        (graphic-char-p key))
-                  (input-insert-char active key))
-                 (t nil))))))))))
+                  (input-insert-char active key)
+                  (values nil t))
+                 (t
+                  (values nil nil))))))))))
 
 (defun run-loop (scr modals)
+  (setf *active-modals* modals)
+  (consume-tui-redraw)
   (unwind-protect
        (catch 'tui-exit
          (handler-case
@@ -601,8 +647,9 @@
                (loop
                  (let ((active (current-modal modals)))
                    (unless active (return))
-                   (let ((action (catch 'modal-action
-                                   (dispatch-event scr active modals))))
+                   (multiple-value-bind (action handled-p)
+                       (catch 'modal-action
+                         (dispatch-event scr active modals))
                      (cond
                        ((eq action :exit)
                         (return))
@@ -622,13 +669,23 @@
                         (set-workspace-layout (second action) scr modals))
                        ((and (consp action) (eq (car action) :push-modal))
                         (let ((new-modal (funcall (second action) scr modals)))
-                          (when (and new-modal (not (find-modal (modal-id new-modal) modals)))
-                            (setf modals (push-modal new-modal modals)))))
+                          (when new-modal
+                            (if (find-modal (modal-id new-modal) modals)
+                                (when (modal-window new-modal)
+                                  (ignore-errors (close (modal-window new-modal))))
+                                (setf modals (push-modal new-modal modals))))))
                        ((consp action)
                         (setf modals action))
-                       (t nil))))
-                 (redraw-modals scr modals)))
+                       (t nil))
+                     (setf *active-modals* modals)
+                     (let ((needs-redraw (consume-tui-redraw)))
+                       (when (or action handled-p needs-redraw)
+                         (redraw-modals scr modals)))))))
            #+sbcl (sb-sys:interactive-interrupt () nil)))
+    (setf *active-modals* nil)
+    (consume-tui-redraw)
+    (when (and scr (fboundp 'crt:cursor-visible-p))
+      (ignore-errors (setf (crt:cursor-visible-p scr) t)))
     (disable-bracketed-paste)
     (ignore-errors (crt:set-mouse-event nil))
     (stop-current-processing modals)
