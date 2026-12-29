@@ -14,7 +14,7 @@
   (args "")
   (help ""))
 
-(declaim (ftype function create-list-modal create-help-modal))
+(declaim (ftype function create-list-modal create-help-modal create-turns-modal))
 
 (defun find-command (name &optional (commands-ls *commands*))
   (when name
@@ -435,10 +435,23 @@
   (register-command "show-turns"
                     (lambda (modals &rest specs)
                       (declare (ignore modals))
-                      (apply #'show-turns (mapcar #'parse-turn-spec-arg specs))
-                      nil)
+                      (let* ((history (conversation-chat-history (ensure-conversation)))
+                             (n (length history))
+                             (indices (when specs
+                                        (expand-index-specs
+                                         (mapcar #'parse-turn-spec-arg specs) n))))
+                        (cond
+                          ((zerop n)
+                           "No turns in current conversation.")
+                          ((and specs (null indices))
+                           "No matching turns found.")
+                          (t
+                           (throw 'modal-action
+                             (list :push-modal
+                                   (lambda (scr ms)
+                                     (create-turns-modal scr ms indices))))))))
                     :args "[idx|lo-hi ...]"
-                    :help "Display turns in the current conversation")
+                    :help "Browse conversation turns and press Enter to inspect one")
 
   (register-command "drop-turns"
                     (lambda (modals &rest specs)

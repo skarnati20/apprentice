@@ -28,4 +28,5 @@
 	       (:file "tui-status")
 	       (:file "tui-commands")
 	       (:file "tui-help")
+	       (:file "tui-turns")
 	       (:file "tui-input")))

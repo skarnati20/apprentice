@@ -18,7 +18,9 @@
   (entries nil)
   (selected 0)
   (scroll-offset 0)
-  (on-select nil))
+  (on-select nil)
+  (close-on-select t)
+  (select-hint "Enter: select"))
 
 (defun compute-help-layout (sh sw)
   "Compute centered popup geometry (y x h w) for a full-size list modal."
@@ -167,7 +169,8 @@
                               (format nil "~d/~d" (1+ (help-state-selected state)) n)
                               "0/0"))
                  (hint (if (help-state-on-select state)
-                           "Up/Down: navigate | Enter: select | q: close"
+                           (format nil "Up/Down: navigate | ~a | q: close"
+                                   (or (help-state-select-hint state) "Enter: select"))
                            "Up/Down: navigate | q: close"))
                  (footer (format nil "~a   [~a]" hint pos-str))
                  (disp (if (> (length footer) inner-w)
@@ -190,7 +193,9 @@
       (render-help-window win state t))))
 
 (defun list-modal-select (modal modals)
-  "Invoke ON-SELECT on the currently highlighted entry and pop MODAL."
+  "Invoke ON-SELECT on the currently highlighted entry.
+   If CLOSE-ON-SELECT is true, pops MODAL first and refreshes status;
+   otherwise keeps MODAL on the stack so ON-SELECT can push a child modal."
   (let* ((state (modal-data modal))
          (on-select (and state (help-state-on-select state)))
          (entries (and state (help-state-entries state)))
@@ -198,11 +203,13 @@
     (when (and on-select entry (not (eq (first entry) :section)))
       (let ((val (if (>= (length entry) 4)
                      (fourth entry)
-                     (first entry)))
-            (next-modals (pop-modal modals)))
-        (funcall on-select val next-modals)
-        (refresh-status-modal next-modals)
-        (throw 'modal-action next-modals)))))
+                     (first entry))))
+        (if (help-state-close-on-select state)
+            (let ((next-modals (pop-modal modals)))
+              (funcall on-select val next-modals)
+              (refresh-status-modal next-modals)
+              (throw 'modal-action next-modals))
+            (funcall on-select val modals))))))
 
 (defun set-help-bindings (modal &key on-select)
   (add-modal-binding modal :up
@@ -263,7 +270,9 @@
                      "Close modal"))
 
 (defun create-list-modal (scr &key (id :list) (title " List ") entries
-                                (initial-selected 0) on-select compact)
+                                (initial-selected 0) on-select
+                                (close-on-select t) (select-hint "Enter: select")
+                                compact)
   "Create a centered, navigable popup modal displaying ENTRIES.
    When ON-SELECT is provided, pressing Enter invokes (ON-SELECT value next-modals)
    and closes the modal. When COMPACT is true, sizes the window snugly to ENTRIES."
@@ -284,7 +293,9 @@
              (state (make-help-state :title title
                                      :entries entries
                                      :selected (or initial-selected 0)
-                                     :on-select on-select))
+                                     :on-select on-select
+                                     :close-on-select close-on-select
+                                     :select-hint select-hint))
              (modal (make-modal
                      :id id
                      :window win
