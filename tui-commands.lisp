@@ -522,7 +522,8 @@
                                       (clear-live-token-history)
                                       (let ((msg (handler-case
                                                      (with-output-to-string (*standard-output*)
-                                                       (load-chat cid :from-anchor from-anchor-p))
+                                                       (load-chat cid :from-anchor from-anchor-p)
+                                                       (sync-active-session-conversation))
                                                    (error (e)
                                                      (format nil "Error loading chat: ~a" e)))))
                                         (when (plusp (length msg))
@@ -594,7 +595,13 @@
           (lambda (idx prefix)
             (declare (ignore prefix))
             (when (= idx 0)
-              '("on" "off")))))
+              '("on" "off"))))
+        (layout-completer
+          (lambda (idx prefix)
+            (declare (ignore prefix))
+            (when (= idx 0)
+              (mapcar (lambda (m) (string-downcase (symbol-name m)))
+                      *tui-layout-modes*)))))
 
     ;; TUI control
     (register-command "help"
@@ -615,11 +622,42 @@
                       (lambda (modals &rest args)
                         (declare (ignore args))
                         (clear)
+                        (sync-active-session-conversation)
                         (clear-live-token-history)
                         (when modals (clear-output-modal modals))
                         "Cleared conversation.")
                       :args ""
                       :help "Clear current conversation and output")
+
+    (register-command "new-window"
+                      (lambda (modals &rest args)
+                        (declare (ignore modals args))
+                        (throw 'modal-action :new-output-window))
+                      :args ""
+                      :help "Create a new output window with dedicated input and conversation")
+
+    (register-command "close-window"
+                      (lambda (modals &rest args)
+                        (declare (ignore modals args))
+                        (if (> (workspace-output-count) 1)
+                            (throw 'modal-action :close-output-window)
+                            "Cannot close the last output window."))
+                      :args ""
+                      :help "Close the currently targeted output window")
+
+    (register-command "layout"
+                      (lambda (modals &optional mode &rest rest)
+                        (declare (ignore modals rest))
+                        (if mode
+                            (let ((kw (parse-keyword-arg mode)))
+                              (unless (member kw *tui-layout-modes* :test #'eq)
+                                (error "Unknown layout ~s. Valid: ~{~(~a~)~^, ~}"
+                                       mode *tui-layout-modes*))
+                              (throw 'modal-action (list :set-layout kw)))
+                            (throw 'modal-action :cycle-layout)))
+                      :args "[mode]"
+                      :help "Cycle or set tmux-style window layout configuration"
+                      :completer layout-completer)
 
     (register-command "quit"
                       (lambda (modals &rest args)

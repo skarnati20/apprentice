@@ -12,13 +12,34 @@
   "In-progress turn list updated on every model turn during an active loop,
    so token statistics in the status bar update live between tool calls.")
 
-(defun set-live-token-history (msgs)
-  (bt:with-lock-held (*output-lock*)
-    (setf *live-token-history* msgs)))
+(defun set-live-token-history (msgs &optional output-id)
+  (let* ((id (or output-id (workspace-active-output-id)))
+         (sess (and id *tui-workspace* (gethash id (tui-workspace-sessions *tui-workspace*)))))
+    (if sess
+        (set-session-live-token-history sess msgs)
+        (bt:with-lock-held (*output-lock*)
+          (setf *live-token-history* msgs)))))
 
-(defun clear-live-token-history ()
-  (bt:with-lock-held (*output-lock*)
-    (setf *live-token-history* nil)))
+(defun clear-live-token-history (&optional output-id)
+  (let* ((id (or output-id (workspace-active-output-id)))
+         (sess (and id *tui-workspace* (gethash id (tui-workspace-sessions *tui-workspace*)))))
+    (if sess
+        (clear-session-live-token-history sess)
+        (bt:with-lock-held (*output-lock*)
+          (setf *live-token-history* nil)))))
+
+(defun active-token-history ()
+  "Return the turn history to display in the status bar for the active output pane."
+  (let* ((active-id (workspace-active-output-id))
+         (sess (and active-id *tui-workspace*
+                    (gethash active-id (tui-workspace-sessions *tui-workspace*)))))
+    (cond
+      ((and sess (chat-session-live-token-history sess))
+       (chat-session-live-token-history sess))
+      ((and sess (chat-session-conversation sess))
+       (conversation-chat-history (chat-session-conversation sess)))
+      (*live-token-history* *live-token-history*)
+      (t *chat-history*))))
 
 (defun history-token-stats (history)
   "Compute (values ctx-tokens total-in total-out total-cached total-reasoning)
@@ -59,14 +80,22 @@
      (format nil "~d" n))))
 
 (defun status-string ()
-  (format nil "Model: ~a | Loop: ~a | C-x o: switch | Anchor: ~a"
-          (ignore-errors (model))
-          (ignore-errors (current-loop))
-          *anchor-dir*))
+  (let ((count (workspace-output-count)))
+    (if (> count 1)
+        (format nil "Model: ~a | Loop: ~a | Layout: ~a (~d) | C-w: layout | Anchor: ~a"
+                (ignore-errors (model))
+                (ignore-errors (current-loop))
+                (workspace-layout-label)
+                count
+                *anchor-dir*)
+        (format nil "Model: ~a | Loop: ~a | C-x o: switch | C-n: new | Anchor: ~a"
+                (ignore-errors (model))
+                (ignore-errors (current-loop))
+                *anchor-dir*))))
 
 (defun status-token-string ()
   "Format right-aligned token status as 'tokens / context-window' (or 'tokens' if no window is set)."
-  (let* ((ctx (history-token-stats (or *live-token-history* *chat-history*)))
+  (let* ((ctx (history-token-stats (active-token-history)))
          (window (and (boundp '*model*)
                       (model-p *model*)
                       (model-context-window *model*))))
