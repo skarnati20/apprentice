@@ -20,7 +20,10 @@
   ;; treated as one atomic unit for cursor movement and backspace deletion.
   (items nil)
   (cursor-pos 0)
-  (next-paste-id 1))
+  (next-paste-id 1)
+  ;; Active Tab-completion cycling state
+  (completion-seed nil)
+  (completion-index 0))
 
 (defun trim-input (input)
   (string-trim '(#\Space #\Tab #\Newline #\Return) input))
@@ -81,6 +84,37 @@
            (push (list (paste-item-label it) '(:bold) :yellow) spans))))
       (flush-text))
     (nreverse spans)))
+
+(defun reset-input-completion (state)
+  "Clear any active Tab-completion cycling state."
+  (setf (input-state-completion-seed state) nil
+        (input-state-completion-index state) 0))
+
+(defun set-input-text (state text)
+  "Replace STATE's input items with plain string TEXT and move cursor to the end."
+  (setf (input-state-items state) (coerce text 'list)
+        (input-state-cursor-pos state) (length text)))
+
+(defun input-completion-info (state)
+  "Return command-completion metadata plist for STATE's current input, or NIL."
+  (let ((items (input-state-items state)))
+    (when (and items (every #'characterp items))
+      (let ((text (input-items->expanded-string items)))
+        (command-completion-info text
+                                 (input-state-completion-seed state)
+                                 (input-state-completion-index state))))))
+
+(defun status-command-hint-spans (modals)
+  "Return styled (text attrs fg) spans for the Status bar when :input is active
+   and contains a potentially valid slash command, or NIL to show default status."
+  (when (listp modals)
+    (let ((active (current-modal modals)))
+      (when (and active (eq (modal-id active) :input))
+        (let ((state (modal-data active)))
+          (when (input-state-p state)
+            (let ((info (input-completion-info state)))
+              (when info
+                (format-command-hint-spans info)))))))))
 
 (defun stop-current-processing (&optional modals)
   (bt:with-lock-held (*tui-chat-lock*)
@@ -218,6 +252,7 @@
     (setf (input-state-items state) nil
           (input-state-cursor-pos state) 0
           (input-state-next-paste-id state) 1)
+    (reset-input-completion state)
     (render-input-window (modal-window modal) state t)
     (when (plusp (length (trim-input expanded)))
       (handle-input expanded modals display))))
@@ -226,6 +261,7 @@
   (let* ((state (modal-data modal))
          (items (input-state-items state))
          (pos (input-state-cursor-pos state)))
+    (reset-input-completion state)
     (when (and (plusp pos) items)
       (setf (input-state-items state)
             (append (subseq items 0 (1- pos)) (subseq items pos)))
@@ -234,12 +270,14 @@
 
 (defun input-move-left (modal)
   (let ((state (modal-data modal)))
+    (reset-input-completion state)
     (when (> (input-state-cursor-pos state) 0)
       (decf (input-state-cursor-pos state))
       (render-input-window (modal-window modal) state t))))
 
 (defun input-move-right (modal)
   (let ((state (modal-data modal)))
+    (reset-input-completion state)
     (when (< (input-state-cursor-pos state) (length (input-state-items state)))
       (incf (input-state-cursor-pos state))
       (render-input-window (modal-window modal) state t))))
@@ -248,6 +286,7 @@
   (let* ((state (modal-data modal))
          (items (input-state-items state))
          (pos (input-state-cursor-pos state)))
+    (reset-input-completion state)
     (setf (input-state-items state) (insert-items-at items pos (list ch)))
     (incf (input-state-cursor-pos state))
     (render-input-window (modal-window modal) state t)))
@@ -261,6 +300,7 @@
            (items (input-state-items state))
            (pos (input-state-cursor-pos state))
            (multi-line (find #\Newline text)))
+      (reset-input-completion state)
       (if (and (not multi-line) (<= (length text) *paste-collapse-threshold*))
           (let ((chars (coerce text 'list)))
             (setf (input-state-items state) (insert-items-at items pos chars))
@@ -271,7 +311,93 @@
             (incf (input-state-cursor-pos state))))
       (render-input-window (modal-window modal) state t))))
 
+(defun input-tab-complete (modal &optional (direction 1))
+  "Autocomplete (or cycle) slash commands and arguments in MODAL."
+  (let* ((state (modal-data modal))
+         (items (and state (input-state-items state))))
+    (when (and state items (every #'characterp items))
+      (let* ((text (input-items->expanded-string items))
+             (seed (input-state-completion-seed state))
+             (info (command-completion-info text seed (input-state-completion-index state))))
+        (when info
+          (case (getf info :phase)
+            (:command
+             (let* ((matches (getf info :matches))
+                    (count (length matches))
+                    (leading (or (getf info :leading) ""))
+                    (prefix (or (getf info :prefix) "")))
+               (when (plusp count)
+                 (cond
+                   ((= count 1)
+                    (let* ((cmd (first matches))
+                           (has-args (plusp (length (command-args cmd))))
+                           (completed (format nil "~a/~a~:[~; ~]"
+                                              leading (command-name cmd) has-args)))
+                      (reset-input-completion state)
+                      (set-input-text state completed)))
+                   (seed
+                    (let* ((next-idx (mod (+ (input-state-completion-index state) direction) count))
+                           (cmd (nth next-idx matches)))
+                      (setf (input-state-completion-index state) next-idx)
+                      (set-input-text state (format nil "~a/~a" leading (command-name cmd)))))
+                   (t
+                    (let* ((exact-first (string-equal prefix (command-name (first matches))))
+                           (start-idx (cond
+                                        (exact-first (mod direction count))
+                                        ((minusp direction) (1- count))
+                                        (t 0)))
+                           (cmd (nth start-idx matches)))
+                      (setf (input-state-completion-seed state)
+                            (list :phase :command :leading leading :prefix prefix)
+                            (input-state-completion-index state) start-idx)
+                      (set-input-text state (format nil "~a/~a" leading (command-name cmd))))))
+                 (render-input-window (modal-window modal) state t))))
+            (:arg
+             (let* ((matches (getf info :matches))
+                    (count (length matches))
+                    (head (or (getf info :head) ""))
+                    (prefix (or (getf info :prefix) ""))
+                    (cmd (getf info :command))
+                    (arg-index (getf info :arg-index)))
+               (when (plusp count)
+                 (cond
+                   ((= count 1)
+                    (let ((completed (concatenate 'string head (first matches))))
+                      (reset-input-completion state)
+                      (set-input-text state completed)))
+                   (seed
+                    (let* ((next-idx (mod (+ (input-state-completion-index state) direction) count))
+                           (val (nth next-idx matches)))
+                      (setf (input-state-completion-index state) next-idx)
+                      (set-input-text state (concatenate 'string head val))))
+                   (t
+                    (let* ((exact-first (string-equal prefix (first matches)))
+                           (start-idx (cond
+                                        (exact-first (mod direction count))
+                                        ((minusp direction) (1- count))
+                                        (t 0)))
+                           (val (nth start-idx matches)))
+                      (setf (input-state-completion-seed state)
+                            (list :phase :arg
+                                  :command-name (command-name cmd)
+                                  :arg-index arg-index
+                                  :prefix prefix
+                                  :head head)
+                            (input-state-completion-index state) start-idx)
+                      (set-input-text state (concatenate 'string head val)))))
+                 (render-input-window (modal-window modal) state t))))))))))
+
 (defun set-input-bindings (modal)
+  (add-modal-binding modal #\Tab
+                     (lambda (m &rest args)
+                       (declare (ignore args))
+                       (input-tab-complete m 1))
+                     "Autocomplete command or argument")
+  (add-modal-binding modal :back-tab
+                     (lambda (m &rest args)
+                       (declare (ignore args))
+                       (input-tab-complete m -1))
+                     "Cycle previous completion candidate")
   (add-modal-binding modal #\newline
                      (lambda (m modals &rest args)
                        (declare (ignore args))

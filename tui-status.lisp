@@ -6,6 +6,8 @@
 ;;;; Status Modal & Token Statistics
 
 
+(declaim (ftype function status-command-hint-spans))
+
 (defvar *live-token-history* nil
   "In-progress turn list updated on every model turn during an active loop,
    so token statistics in the status bar update live between tool calls.")
@@ -74,7 +76,24 @@
                 (format-token-count window))
         (format-token-count ctx))))
 
-(defun render-status-window (win active-p)
+(defun render-status-spans (win spans y start-x max-w)
+  "Render styled (text attrs fg) SPANS on row Y starting at START-X, clipped to MAX-W."
+  (when (plusp max-w)
+    (let ((col 0))
+      (dolist (span spans)
+        (when (< col max-w)
+          (destructuring-bind (str attrs fg) span
+            (let* ((avail (- max-w col))
+                   (chunk (if (> (length str) avail) (subseq str 0 avail) str))
+                   (clen (length chunk)))
+              (when (plusp clen)
+                (crt:add-string win chunk
+                                :y y :x (+ start-x col)
+                                :attributes attrs
+                                :fgcolor fg)
+                (incf col clen)))))))))
+
+(defun render-status-window (win active-p &optional modals)
   (when win
     (bt:with-lock-held (*output-lock*)
       (crt:clear win)
@@ -84,20 +103,24 @@
              (border-attr (if active-p '(:bold) '(:dim))))
         ;; Draw colored outline
         (draw-box-outline win " Status " color-pair border-attr)
-        ;; Render left status and right-aligned tokens / context window
+        ;; Render left status (or active command completion hint) and right-aligned tokens
         (when (and (>= h 3) (>= w 5))
-          (let* ((left-str (status-string))
+          (let* ((hint-spans (when (and modals (fboundp 'status-command-hint-spans))
+                               (status-command-hint-spans modals)))
                  (right-str (status-token-string))
                  (inner-w (- w 4))
                  (right-len (length right-str)))
             (if (<= right-len inner-w)
                 (let* ((max-left (max 0 (- inner-w right-len 2)))
-                       (disp-left (if (> (length left-str) max-left)
-                                      (subseq left-str 0 max-left)
-                                      left-str))
                        (right-x (+ 2 (- inner-w right-len))))
-                  (when (plusp (length disp-left))
-                    (crt:add-string win disp-left :y 1 :x 2))
+                  (if hint-spans
+                      (render-status-spans win hint-spans 1 2 max-left)
+                      (let* ((left-str (status-string))
+                             (disp-left (if (> (length left-str) max-left)
+                                            (subseq left-str 0 max-left)
+                                            left-str)))
+                        (when (plusp (length disp-left))
+                          (crt:add-string win disp-left :y 1 :x 2))))
                   (crt:add-string win right-str :y 1 :x right-x))
                 (let ((disp-right (subseq right-str 0 inner-w)))
                   (crt:add-string win disp-right :y 1 :x 2)))))
@@ -109,7 +132,8 @@
     (let ((st-modal (find-modal :status modals)))
       (when (and st-modal (modal-window st-modal))
         (render-status-window (modal-window st-modal)
-                              (eq st-modal (current-modal modals)))))))
+                              (eq st-modal (current-modal modals))
+                              modals)))))
 
 (defun create-status-modal (h w &optional (y 0) (x 0))
   (let* ((win (make-instance 'crt:window
@@ -129,5 +153,5 @@
                               (let ((w (modal-window m))
                                     (active-p (eq m (current-modal modals))))
                                 (when w
-                                  (render-status-window w active-p)))))))
+                                  (render-status-window w active-p modals)))))))
     modal))
