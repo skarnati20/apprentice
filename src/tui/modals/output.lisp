@@ -1089,6 +1089,7 @@
                  :text-p t
                  :activatable-p t
                  :data state
+                 :visible-fn #'output-modal-visible-p
                  :geometry-fn (lambda (sh sw) (compute-output-pane-geometry sh sw id))
                  :render-fn (lambda (m scr &optional modals)
                               (declare (ignore scr))

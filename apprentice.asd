@@ -43,10 +43,17 @@
 			     (:module "tui"
 			      :serial t
 			      :components ((:file "chat")
+					   (:file "modal")
+					   (:file "workspace")
 					   (:file "tui")
-					   (:file "output")
-					   (:file "status")
-					   (:file "commands")
-					   (:file "help")
-					   (:file "turns")
-					   (:file "input")))))))
+					   (:module "commands"
+					    :serial t
+					    :components ((:file "commands")
+							 (:file "definitions")))
+					   (:module "modals"
+					    :serial t
+					    :components ((:file "output")
+							 (:file "status")
+							 (:file "help")
+							 (:file "turns")
+							 (:file "input")))))))))

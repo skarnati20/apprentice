@@ -490,6 +490,8 @@
                  :text-p t
                  :activatable-p t
                  :data state
+                 :on-char-fn #'input-insert-char
+                 :on-paste-fn #'input-insert-paste
                  :geometry-fn (lambda (sh sw) (nth-value 1 (compute-layout sh sw)))
                  :render-fn (lambda (m scr &optional modals)
                               (declare (ignore scr))
