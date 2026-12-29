@@ -168,10 +168,3 @@
 		(ellipsize (one-line (turn-body turn)) limit))))
     (format t "~&~a of ~a turn~:p shown.~%" (length idx) n))
   (values))
-
-
-;; Automatically restore global preset, env, and scratch if present on package load
-(eval-when (:load-toplevel :execute)
-  (ignore-errors (load-preset :global :silent t))
-  (ignore-errors (load-env :global :silent t))
-  (ignore-errors (compile-scratch :global)))

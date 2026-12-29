@@ -565,6 +565,18 @@
         nil)))
 
 
+;;;; Runtime Global Config Restoration
+
+
+(defun load-global-config (&key (silent t))
+  "Restores global preset, environment variables, and scratch extensions at runtime."
+  (let ((*standard-output* (if silent (make-broadcast-stream) *standard-output*)))
+    (ignore-errors (load-preset :global :silent silent))
+    (ignore-errors (load-env :global :silent silent))
+    (ignore-errors (compile-scratch :global)))
+  (values))
+
+
 ;;;; Anchor Directory Switching
 
 

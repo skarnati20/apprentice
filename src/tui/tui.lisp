@@ -343,6 +343,9 @@
               (list in-modal out-modal status-modal))))))))
 
 (defun start-tui ()
+  (unless (uiop:getenv "TERM")
+    (setf (uiop:getenv "TERM") "xterm-256color"))
+  (load-global-config :silent t)
   (run-tui #'init-modals
            :action-handler #'handle-workspace-action
            :on-exit #'stop-current-processing))
