@@ -26,4 +26,6 @@
 	       (:file "tui")
 	       (:file "tui-output")
 	       (:file "tui-status")
+	       (:file "tui-commands")
+	       (:file "tui-help")
 	       (:file "tui-input")))

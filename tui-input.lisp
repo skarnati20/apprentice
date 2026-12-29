@@ -13,9 +13,7 @@
 (defun trim-input (input)
   (string-trim '(#\Space #\Tab #\Newline) input))
 
-(defvar *current-modals* nil)
-
-(defun stop-current-processing (&optional (modals *current-modals*))
+(defun stop-current-processing (&optional modals)
   (bt:with-lock-held (*tui-chat-lock*)
     (setf *message-queue* nil)
     (setf *chat-processing* nil))
@@ -37,7 +35,7 @@
                 (render-output-window win state (eq out-modal (current-modal modals)))))))))
     (refresh-status-modal modals)))
 
-(defun on-completion (reply &optional (modals *current-modals*))
+(defun on-completion (reply &optional modals)
   (clear-live-token-history)
   (cond
     ((listp modals)
@@ -47,7 +45,7 @@
      (commit-modal-reply reply (list modals)))
     (t nil)))
 
-(defun on-chat-completion (reply &optional (modals *current-modals*))
+(defun on-chat-completion (reply &optional modals)
   (on-completion reply modals))
 
 (defun slash-command-p (input)
@@ -76,7 +74,6 @@
 (defun handle-input (input modals)
   (let ((trimmed (trim-input input)))
     (when (plusp (length trimmed))
-      (setf *current-modals* modals)
       (if (slash-command-p trimmed)
           (let ((res (eval-slash-function trimmed modals)))
             (add-modal-output (format nil "> ~a" trimmed) modals :markdown nil)

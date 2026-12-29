@@ -88,10 +88,14 @@
 
 (defun pop-modal (modals)
   (when modals
-    (let ((top (car modals)))
+    (let ((top (car modals))
+          (rest (cdr modals)))
       (when (and top (modal-window top))
         (ignore-errors (close (modal-window top))))
-      (cdr modals))))
+      (dolist (m rest)
+        (when (and m (modal-window m))
+          (ignore-errors (crt:touch (modal-window m)))))
+      rest)))
 
 (defun switch-modal-to (id modals)
   (let ((target (find-modal id modals)))
@@ -177,7 +181,12 @@
        (setf *pending-keymap* nil)
        nil))))
 
-(declaim (ftype function input-insert-char create-input-modal create-output-modal create-status-modal))
+(declaim (ftype function
+                input-insert-char
+                create-input-modal
+                create-output-modal
+                create-status-modal
+                stop-current-processing))
 
 (defun dispatch-event (scr active modals)
   (let* ((win (modal-window active))
@@ -200,92 +209,39 @@
                   (t nil)))))))))
 
 (defun run-loop (scr modals)
-  (redraw-modals scr modals)
-  (loop
-    (let ((active (current-modal modals)))
-      (unless active (return))
-      (let ((action (catch 'modal-action
-                      (dispatch-event scr active modals))))
-        (cond
-          ((eq action :exit)
-           (return))
-          ((eq action :switch-modal)
-           (setf modals (cycle-modal modals)))
-          ((consp action)
-           (setf modals action))
-          (t nil))))
-    (redraw-modals scr modals)))
-
-
-;; Commands
-
-
-(defparameter *commands* nil)
-
-(defstruct command
-  name
-  fn)
-
-(defun find-command (name &optional (commands-ls *commands*))
-  (when name
-    (let ((str (string-downcase (string-trim '(#\/ #\Space) (string name)))))
-      (find str commands-ls :key #'command-name :test #'string=))))
-
-(defun register-command (name fn &optional (commands-ls nil commands-ls-p))
-  (let* ((str (string-downcase (string-trim '(#\/ #\Space) (string name))))
-         (target-list (if commands-ls-p commands-ls *commands*))
-         (existing (find str target-list :key #'command-name :test #'string=))
-         (cmd (make-command :name str :fn fn)))
-    (if existing
-        (setf (command-fn existing) fn)
-        (if commands-ls-p
-            (push cmd commands-ls)
-            (push cmd *commands*)))
-    cmd))
-
-(defun dispatch-command (command &rest args)
-  (let ((cmd (cond
-               ((command-p command) command)
-               (t (find-command command)))))
-    (if cmd
-        (apply (command-fn cmd) args)
-        (format nil "Unknown command: ~a" command))))
-
-
+  (unwind-protect
+       (catch 'tui-exit
+         (handler-case
+             (progn
+               (redraw-modals scr modals)
+               (loop
+                 (let ((active (current-modal modals)))
+                   (unless active (return))
+                   (let ((action (catch 'modal-action
+                                   (dispatch-event scr active modals))))
+                     (cond
+                       ((eq action :exit)
+                        (return))
+                       ((eq action :switch-modal)
+                        (setf modals (cycle-modal modals)))
+                       ((and (consp action) (eq (car action) :push-modal))
+                        (let ((new-modal (funcall (second action) scr)))
+                          (when (and new-modal (not (find-modal (modal-id new-modal) modals)))
+                            (setf modals (push-modal new-modal modals)))))
+                       ((consp action)
+                        (setf modals action))
+                       (t nil))))
+                 (redraw-modals scr modals)))
+           #+sbcl (sb-sys:interactive-interrupt () nil)))
+    (ignore-errors (crt:set-mouse-event nil))
+    (stop-current-processing modals)
+    (close-modals modals)))
 
 
 ;;;; Current TUI Configuration
 
 
 (defparameter *global-keymap* (make-instance 'crt:keymap))
-
-
-;; Add Commands
-
-
-(defparameter *excluded-package-commands*
-  '(start-tui chat tui-chat))
-
-(defun add-default-commands ()
-  (setf *commands* nil)
-  (do-external-symbols (sym :apprentice)
-    (when (and (fboundp sym)
-               (not (macro-function sym))
-               (not (member sym *excluded-package-commands* :test #'string-equal)))
-      (register-command (symbol-name sym) (symbol-function sym))))
-  (register-command "quit" (lambda (&rest args) (declare (ignore args)) (throw 'tui-exit nil)))
-  (register-command "exit" (lambda (&rest args) (declare (ignore args)) (throw 'tui-exit nil)))
-  (register-command "clear" (lambda (&rest args) (declare (ignore args)) "Cleared conversation."))
-  (register-command "help" (lambda (&rest args)
-                             (declare (ignore args))
-                             "Available commands: /quit, /exit, /clear, /model, /set-model, /help ..."))
-  (setf *commands* (sort *commands* #'string< :key #'command-name)))
-
-(add-default-commands)
-
-
-;; Add Global Keybinds
-
 
 (defun set-global-keymap ()
   (setf (crt:bindings *global-keymap*) nil))
@@ -313,12 +269,4 @@
                         :cursor-visible t
                         :enable-colors t)
     (ignore-errors (crt:set-mouse-event nil))
-    (let ((modals (init-modals scr)))
-      (unwind-protect
-           (catch 'tui-exit
-             (handler-case
-                 (run-loop scr modals)
-               #+sbcl (sb-sys:interactive-interrupt () nil)))
-        (ignore-errors (crt:set-mouse-event nil))
-        (stop-current-processing)
-        (close-modals modals)))))
+    (run-loop scr (init-modals scr))))
