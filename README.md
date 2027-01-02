@@ -16,6 +16,32 @@ Apprentice is based on **four** key harness abstractions:
 
 See the [Extending The Harness](#extending-the-harness) section on how to define these abstractions on your own.
 
+## Installation
+
+Install the standalone `apprentice` binary on macOS and Linux using `curl`:
+
+```sh
+curl -LsSf https://raw.githubusercontent.com/skarnati20/apprentice/main/install.sh | sh
+```
+
+Or with `wget`:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/skarnati20/apprentice/main/install.sh | sh
+```
+
+To install a specific version:
+
+```sh
+curl -LsSf https://raw.githubusercontent.com/skarnati20/apprentice/main/install.sh | sh -s -- v0.1.0
+```
+
+Once installed, launch Apprentice with:
+
+```sh
+apprentice
+```
+
 ## Getting Started
 
 First, clone the repository and load and enter the apprentice package:
