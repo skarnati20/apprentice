@@ -11,17 +11,34 @@
 ;;;; Active Stream Cancellation
 
 
+(defvar *active-stream-lock* (bt:make-lock "active-stream-lock"))
+(defvar *active-stream-processes* nil
+  "List of currently running streaming curl process-infos.")
 (defvar *active-stream-process* nil
-  "Currently running streaming curl process-info, if any, so out-of-band cancellation can terminate it.")
+  "Most recently launched streaming curl process-info, if any.")
+(defvar *on-stream-process-fn* nil
+  "Optional dynamic callback (lambda (proc-or-nil)) invoked when STREAM-MODEL starts/stops a subprocess.")
+
+(defun terminate-stream-process (proc)
+  "Terminate a single streaming curl subprocess cleanly."
+  (when proc
+    (bt:with-lock-held (*active-stream-lock*)
+      (setf *active-stream-processes* (remove proc *active-stream-processes* :test #'eq))
+      (when (eq *active-stream-process* proc)
+        (setf *active-stream-process* (first *active-stream-processes*))))
+    (ignore-errors (uiop:terminate-process proc :urgent t))
+    (ignore-errors (close (uiop:process-info-output proc)))
+    (ignore-errors (close (uiop:process-info-error-output proc)))))
 
 (defun close-active-stream ()
-  "Terminate any active streaming curl subprocess cleanly."
-  (let ((proc *active-stream-process*))
-    (when proc
-      (setf *active-stream-process* nil)
-      (ignore-errors (uiop:terminate-process proc :urgent t))
-      (ignore-errors (close (uiop:process-info-output proc)))
-      (ignore-errors (close (uiop:process-info-error-output proc))))))
+  "Terminate all active streaming curl subprocesses cleanly."
+  (let ((procs nil))
+    (bt:with-lock-held (*active-stream-lock*)
+      (setf procs *active-stream-processes*
+            *active-stream-processes* nil
+            *active-stream-process* nil))
+    (dolist (proc procs)
+      (terminate-stream-process proc))))
 
 
 ;;;; Low-Level HTTP / SSE Reading
@@ -366,8 +383,12 @@
 						   :error-output :stream
 						   :external-format :utf-8)
 			 out-stream (uiop:process-info-output proc)
-			 err-stream (uiop:process-info-error-output proc)
-			 *active-stream-process* proc)
+			 err-stream (uiop:process-info-error-output proc))
+		   (bt:with-lock-held (*active-stream-lock*)
+		     (push proc *active-stream-processes*)
+		     (setf *active-stream-process* proc))
+		   (when *on-stream-process-fn*
+		     (ignore-errors (funcall *on-stream-process-fn* proc)))
 		   (let ((status (read-http-response-status out-stream)))
 		     (cond
 		       ((null status)
@@ -385,8 +406,13 @@
 			(fail-turn (decode-http-error-body status (read-stream-to-string out-stream))))
 		       (t
 			(consume-sse-stream model out-stream :on-event on-event))))))
-	    (when (and proc (eq *active-stream-process* proc))
-	      (setf *active-stream-process* nil))
+	    (when proc
+	      (bt:with-lock-held (*active-stream-lock*)
+		(setf *active-stream-processes* (remove proc *active-stream-processes* :test #'eq))
+		(when (eq *active-stream-process* proc)
+		  (setf *active-stream-process* (first *active-stream-processes*))))
+	      (when *on-stream-process-fn*
+		(ignore-errors (funcall *on-stream-process-fn* nil))))
 	    (when out-stream (ignore-errors (close out-stream)))
 	    (when err-stream (ignore-errors (close err-stream)))
 	    (when proc

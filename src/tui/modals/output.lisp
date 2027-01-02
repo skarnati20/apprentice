@@ -111,11 +111,12 @@
                    (progn
                      (setf after-prompt-blank nil)
                      (push line out))))
-             (emit-prompt (prompt line-tag)
+             (emit-prompt (prompt line-tag &optional first-tag)
                (unless (and out (null (car out)))
                  (push nil out))
-               (dolist (pl (prompt-text->lines prompt))
-                 (push (list line-tag pl) out))
+               (loop for pl in (prompt-text->lines prompt)
+                     for first-p = t then nil do
+                       (push (list (if (and first-p first-tag) first-tag line-tag) pl) out))
                (push nil out)
                (setf after-prompt-blank t)))
         (loop for item in items
@@ -124,7 +125,7 @@
                   ((user-prompt-line-p item)
                    (emit-prompt (second item) :user-prompt-text))
                   ((queued-line-p item)
-                   (emit-prompt (second item) :queued-text))
+                   (emit-prompt (second item) :queued-text :queued-first-line))
                   ((tool-call-line-p item)
                    (destructuring-bind (tag name args result) item
                      (declare (ignore tag))
@@ -164,9 +165,16 @@
     ((and (consp line) (eq (car line) :user-prompt-text))
      (list (list (second line) *user-prompt-attrs* *user-prompt-color*)))
     ((queued-line-p line)
-     (list (list (format nil "> ~a" (second line)) '(:dim) *user-prompt-color*)))
+     (list (list "[queued] " '(:dim) :yellow)
+           (list (format nil "> ~a" (second line)) '(:dim) *user-prompt-color*)))
+    ((and (consp line) (eq (car line) :queued-first-line))
+     (list (list "[queued] " '(:dim) :yellow)
+           (list (second line) '(:dim) *user-prompt-color*)))
     ((and (consp line) (eq (car line) :queued-text))
-     (list (list (second line) '(:dim) *user-prompt-color*)))
+     (list (list "         " nil nil)
+           (list (second line) '(:dim) *user-prompt-color*)))
+    ((and (consp line) (eq (car line) :interrupted))
+     (list (list "[Interrupted]" '(:dim) :yellow)))
     ((and (consp line) (eq (car line) :tool-call-header))
      (destructuring-bind (tag name args) line
        (declare (ignore tag))
@@ -222,17 +230,17 @@
 ;;;; Output Buffer Mutations
 
 
-(defun add-modal-prompt (prompt modals &key output-id (thinking t))
-  "Add PROMPT to the target output modal. When THINKING is true and the pane is
+(defun add-modal-prompt (prompt modals &key output-id (thinking t) busy)
+  "Add PROMPT to the target output modal. When THINKING is true and the pane/session is
    already thinking/streaming, add as queued; otherwise add as an active user prompt
    (followed by [Thinking...] when THINKING is true)."
   (with-output-state (state modals output-id)
-    (let* ((busy (and thinking (some #'active-reply-line-p (output-state-lines state))))
-           (new-line (if busy
+    (let* ((is-busy (and thinking (or busy (some #'active-reply-line-p (output-state-lines state)))))
+           (new-line (if is-busy
                          (make-queued-line prompt)
                          (make-user-prompt-line prompt))))
       (setf (output-state-lines state)
-            (if (or busy (not thinking))
+            (if (or is-busy (not thinking))
                 (append (output-state-lines state) (list new-line))
                 (append (output-state-lines state) (list new-line (copy-tree *thinking-line*))))))))
 
@@ -353,6 +361,55 @@
           (setf (output-state-lines state)
                 (remove-if #'active-reply-line-p (output-state-lines state)))
           (text-view-invalidate state))))))
+
+(defun output-modal-active-reply-p (modals &key output-id)
+  "Return T if the target output modal currently has a [Thinking...] or :streaming line."
+  (let ((out-modal (resolve-output-modal modals output-id)))
+    (when out-modal
+      (let ((state (modal-data out-modal)))
+        (when (output-state-p state)
+          (bt:with-lock-held (*output-lock*)
+            (not (null (some #'active-reply-line-p (output-state-lines state))))))))))
+
+(defun remove-last-queued-line (modals &key output-id)
+  "Remove the most recently added (:queued ...) line from the target output modal.
+   Returns T if a queued line was removed."
+  (let ((removed nil))
+    (with-output-state (state modals output-id :follow nil)
+      (let* ((lines (output-state-lines state))
+             (idx (position-if #'queued-line-p lines :from-end t)))
+        (when idx
+          (setf removed t
+                (output-state-lines state)
+                (append (subseq lines 0 idx) (subseq lines (1+ idx)))))))
+    removed))
+
+(defun interrupt-output-modal-reply (modals &key output-id)
+  "Finalize any partially streamed text, replace [Thinking...] with [Interrupted],
+   and clear any queued markers on the target output modal."
+  (with-output-state (state modals output-id)
+    (let ((new-lines nil)
+          (interrupted-added nil))
+      (dolist (line (output-state-lines state))
+        (cond
+          ((streaming-line-p line)
+           (let ((text (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                    (streaming-line-text line))))
+             (when (plusp (length text))
+               (dolist (ml (parse-markdown-to-spans text))
+                 (push ml new-lines))))
+           (push (list :interrupted) new-lines)
+           (setf interrupted-added t))
+          ((thinking-line-p line)
+           (push (list :interrupted) new-lines)
+           (setf interrupted-added t))
+          ((queued-line-p line)
+           nil)
+          (t
+           (push line new-lines))))
+      (unless interrupted-added
+        (push (list :interrupted) new-lines))
+      (setf (output-state-lines state) (nreverse new-lines)))))
 
 
 ;;;; Output Modal Labels & Constructor

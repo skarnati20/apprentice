@@ -602,11 +602,12 @@
                      (lambda (m modals &rest args)
                        (declare (ignore args))
                        (unless (text-view-cancel-mark m)
-                         (when closable-p
-                           (throw 'modal-action (pop-modal modals)))))
+                         (if closable-p
+                             (throw 'modal-action (pop-modal modals))
+                             (handle-escape-interrupt modals :focus-input-on-recall t))))
                      (if closable-p
                          "Cancel copy selection or close modal"
-                         "Cancel copy selection"))
+                         "Cancel selection, recall queued message, or interrupt"))
   (when closable-p
     (bind-keys modal (list #\q #\Q)
                (lambda (m modals &rest args)

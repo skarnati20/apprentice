@@ -14,6 +14,10 @@
                 add-modal-tool-call
                 commit-modal-reply
                 clear-active-reply-lines
+                output-modal-active-reply-p
+                remove-last-queued-line
+                interrupt-output-modal-reply
+                input-restore-queued-job
                 refresh-status-modal
                 set-live-token-history
                 clear-live-token-history))
@@ -205,9 +209,19 @@
                   (setf (crt:input-blocking win) (or orig-blocking *tui-poll-interval-ms*))))))))
     (normalize-newlines raw)))
 
+(defun configure-escdelay (&optional (ms 25))
+  "Lower ncurses ESCDELAY from 1000ms so bare Escape responds immediately while preserving CSI sequences."
+  (ignore-errors
+    (when (cffi:foreign-symbol-pointer "set_escdelay")
+      (cffi:foreign-funcall "set_escdelay" :int ms :int))))
+
 (defun find-handler-for-key (keymap key)
   (let* ((target-map (or *pending-keymap* keymap))
-         (key-spec (if (keywordp key) (crt:make-key :name key) key))
+         (key-spec (cond
+                     ((keywordp key) (crt:make-key :name key))
+                     ((and (characterp key) (char= key #\Escape))
+                      (crt:make-key :name :escape))
+                     (t key)))
          (handler (or (crt::get-event-handler target-map key-spec)
                       (and (characterp key)
                            (crt::get-event-handler target-map key)))))
@@ -269,7 +283,36 @@
           (clear-active-reply-lines m)))))
   (request-tui-redraw))
 
-(defun handle-input (input modals &optional display-text)
+(defun handle-escape-interrupt (modals &key focus-input-on-recall)
+  "Handle Escape in workspace modals:
+   1. If the active output session has queued messages, pop the most recent one
+      back into the Input modal (and focus Input if FOCUS-INPUT-ON-RECALL is true).
+   2. Otherwise, if the active output session is processing/streaming, interrupt it."
+  (let* ((target-id (workspace-active-output-id))
+         (sess (and target-id (workspace-session-for target-id))))
+    (cond
+      ((and sess (chat-session-has-queued-p sess))
+       (let ((job (pop-last-queued-job sess)))
+         (when job
+           (remove-last-queued-line modals :output-id target-id)
+           (let ((in-modal (find-modal :input modals)))
+             (when in-modal
+               (input-restore-queued-job in-modal job)))
+           (request-tui-redraw)
+           (when focus-input-on-recall
+             (throw 'modal-action (list :focus-modal :input)))
+           t)))
+      ((or (and sess (chat-session-busy-p sess))
+           (output-modal-active-reply-p modals :output-id target-id))
+       (when sess
+         (interrupt-chat-session sess))
+       (interrupt-output-modal-reply modals :output-id target-id)
+       (clear-live-token-history target-id)
+       (refresh-status-modal modals)
+       t)
+      (t nil))))
+
+(defun handle-input (input modals &optional display-text items)
   (let ((trimmed (trim-input input))
         (disp (trim-input (or display-text input)))
         (target-id (workspace-active-output-id)))
@@ -282,10 +325,13 @@
               (add-modal-output (format nil "~a" res) modals :output-id target-id))
             (refresh-status-modal modals))
           ;; Normal chat input: display compact pill text in target Output, send full expanded text to model
-          (let ((sess (and target-id (workspace-session-for target-id))))
-            (add-modal-prompt disp modals :output-id target-id)
+          (let* ((sess (and target-id (workspace-session-for target-id)))
+                 (busy (and sess (chat-session-busy-p sess))))
+            (add-modal-prompt disp modals :output-id target-id :busy busy)
             (enqueue-chat-message trimmed
                                   :session sess
+                                  :display disp
+                                  :items items
                                   :on-token (lambda (chunk)
                                               (append-modal-stream-token chunk nil :output-id target-id))
                                   :on-tool-call (lambda (name args result)
@@ -433,6 +479,7 @@
   (crt:with-screen (scr :input-echoing nil
                         :cursor-visible t
                         :enable-colors t)
+    (configure-escdelay)
     (ignore-errors (crt:set-mouse-event nil))
     (enable-bracketed-paste)
     (enable-sgr-mouse)

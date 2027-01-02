@@ -316,6 +316,28 @@
         (active-p
          (crt:move win 0 0))))))
 
+(defun input-restore-queued-job (modal job)
+  "Restore a popped QUEUED-CHAT-JOB back into Input MODAL's buffer for editing.
+   If MODAL already contains draft text, prepends the recalled message before it."
+  (let ((state (and modal (modal-data modal))))
+    (when (and (input-state-p state) (queued-chat-job-p job))
+      (let* ((recalled (or (copy-list (queued-chat-job-items job))
+                           (coerce (or (queued-chat-job-display job)
+                                       (queued-chat-job-prompt job)
+                                       "")
+                                   'list)))
+             (existing (input-state-items state))
+             (combined (cond
+                         ((and recalled existing)
+                          (append recalled (list #\Space) existing))
+                         (recalled recalled)
+                         (t existing))))
+        (input-clear-selection-state state)
+        (reset-input-completion state)
+        (setf (input-state-before state) (nreverse combined)
+              (input-state-after state) nil)
+        nil))))
+
 (defun input-submit (modal modals on-submit)
   (let* ((state (modal-data modal))
          (items (input-state-items state))
@@ -323,7 +345,7 @@
          (display (input-items->string items :expand nil)))
     (clear-input-state state)
     (when (and on-submit (plusp (length (trim-input expanded))))
-      (funcall on-submit expanded modals display))))
+      (funcall on-submit expanded modals display items))))
 
 (defun input-delete-char (modal)
   (let ((state (modal-data modal)))
@@ -551,11 +573,11 @@
                            (input-insert-paste m clip))))
                      "Paste from system clipboard")
   (add-modal-binding modal :escape
-                     (lambda (m &rest args)
+                     (lambda (m modals &rest args)
                        (declare (ignore args))
                        (unless (input-clear-selection m)
-                         (throw 'tui-exit nil)))
-                     "Cancel selection or exit the TUI"))
+                         (handle-escape-interrupt modals)))
+                     "Cancel selection, recall queued message, or interrupt"))
 
 (defun create-input-modal (h w &key (y 0) (x 0)
                                     (on-submit #'handle-input)
