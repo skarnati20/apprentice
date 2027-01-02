@@ -4,7 +4,8 @@
 
 (declaim (ftype function
                 make-input-state
-                create-output-modal))
+                create-output-modal
+                request-tui-redraw))
 
 
 ;;;; Layout Geometry
@@ -91,7 +92,8 @@
   (next-output-num 1)
   (layout-mode :even-horizontal)
   (input-states (make-hash-table :test #'eq))
-  (sessions (make-hash-table :test #'eq)))
+  (sessions (make-hash-table :test #'eq))
+  (output-names (make-hash-table :test #'eq)))
 
 (defvar *tui-workspace* nil
   "Active multi-pane workspace state for the TUI.")
@@ -138,6 +140,41 @@
   (let ((ids (workspace-output-ids))
         (cur (workspace-active-output-id)))
     (or (and ids cur (position cur ids :test #'eq)) 0)))
+
+(defun valid-window-name-p (name)
+  "Return T if NAME is a non-empty single word containing no whitespace or control characters."
+  (and (stringp name)
+       (plusp (length name))
+       (every (lambda (c)
+                (and (graphic-char-p c)
+                     (not (member c '(#\Space #\Tab #\Newline #\Return #\Page #\Vt)))))
+              name)))
+
+(defun workspace-output-name (output-id)
+  "Return the custom name assigned to OUTPUT-ID, or NIL if unnamed."
+  (when (and *tui-workspace* output-id)
+    (gethash output-id (tui-workspace-output-names *tui-workspace*))))
+
+(defun workspace-output-display-name (output-id)
+  "Return the display label for OUTPUT-ID: its custom name if set,
+   otherwise \"Output #N\" when multiple windows exist or \"Output\" when single."
+  (or (workspace-output-name output-id)
+      (if (> (workspace-output-count) 1)
+          (format nil "Output #~d" (output-modal-number output-id))
+          "Output")))
+
+(defun rename-output-window (name &optional (output-id (workspace-active-output-id)))
+  "Rename OUTPUT-ID (defaulting to the active output window) to single-word NAME.
+   Signals an error if NAME is invalid or OUTPUT-ID is not an open output window."
+  (unless (valid-window-name-p name)
+    (error "Window name must be a single word with no spaces."))
+  (let ((ws (ensure-workspace)))
+    (unless (and output-id (member output-id (tui-workspace-output-ids ws) :test #'eq))
+      (error "No active output window to rename."))
+    (setf (gethash output-id (tui-workspace-output-names ws)) name)
+    (when (fboundp 'request-tui-redraw)
+      (request-tui-redraw))
+    name))
 
 (defun workspace-layout-mode ()
   (if *tui-workspace*
@@ -339,6 +376,7 @@
           (when sess (stop-chat-session sess))
           (remhash active-id (tui-workspace-sessions ws))
           (remhash active-id (tui-workspace-input-states ws))
+          (remhash active-id (tui-workspace-output-names ws))
           (setf (tui-workspace-output-ids ws) remaining-ids)
           (when (and target-modal (modal-window target-modal))
             (ignore-errors (close (modal-window target-modal))))

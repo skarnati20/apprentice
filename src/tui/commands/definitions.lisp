@@ -86,7 +86,9 @@
         (destructuring-bind (label desc) d
           (push (list (format nil "  ~a" label) "" desc) entries))))
     (dolist (m modals)
-      (let ((title (string-capitalize (symbol-name (modal-id m))))
+      (let ((title (if (output-modal-p m)
+                       (workspace-output-display-name (modal-id m))
+                       (string-capitalize (symbol-name (modal-id m)))))
             (docs (collect-modal-keybind-docs m)))
         (push (list :section title) entries)
         (if docs
@@ -365,6 +367,20 @@
                             "Cannot close the last output window."))
                       :args ""
                       :help "Close the currently targeted output window")
+
+    (register-command "rename-window"
+                      (lambda (modals &optional name &rest rest)
+                        (declare (ignore modals))
+                        (cond
+                          ((null name)
+                           (error "Usage: /rename-window <name>"))
+                          (rest
+                           (error "Window name must be a single word with no spaces."))
+                          (t
+                           (rename-output-window name)
+                           (format nil "Renamed window to `~a`." name))))
+                      :args "<name>"
+                      :help "Rename the currently targeted output window (single word, no spaces)")
 
     (register-command "layout"
                       (lambda (modals &optional mode &rest rest)

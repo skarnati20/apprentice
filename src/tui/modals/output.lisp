@@ -416,9 +416,7 @@
 
 
 (defun output-modal-label (modal)
-  (if (> (workspace-output-count) 1)
-      (format nil "Output #~d" (output-modal-number (modal-id modal)))
-      "Output"))
+  (workspace-output-display-name (modal-id modal)))
 
 (defun output-modal-targeted-p (modal)
   (and (> (workspace-output-count) 1)

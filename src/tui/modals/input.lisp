@@ -271,15 +271,20 @@
 
 
 (defun input-title-string ()
-  (let ((count (workspace-output-count)))
-    (if (> count 1)
-        (let ((active-id (workspace-active-output-id))
-              (pos (workspace-active-output-position)))
-          (format nil " Input -> Output #~d (~d/~d) "
-                  (output-modal-number active-id)
-                  (1+ pos)
-                  count))
-        " Input ")))
+  (let* ((count (workspace-output-count))
+         (active-id (workspace-active-output-id))
+         (custom-name (workspace-output-name active-id)))
+    (cond
+      ((> count 1)
+       (let ((pos (workspace-active-output-position)))
+         (format nil " Input -> ~a (~d/~d) "
+                 (workspace-output-display-name active-id)
+                 (1+ pos)
+                 count)))
+      (custom-name
+       (format nil " Input -> ~a " custom-name))
+      (t
+       " Input "))))
 
 (defun render-input-window (win state active-p &key (title-fn #'input-title-string))
   (with-modal-frame (win h w)
