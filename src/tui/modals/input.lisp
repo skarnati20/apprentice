@@ -23,6 +23,12 @@
   (before nil)
   (after nil)
   (next-paste-id 1)
+  ;; Horizontal viewport scroll offset (in display columns)
+  (view-start 0)
+  ;; Half-open item-index selection [sel-start, sel-end) and active mouse drag anchor
+  (sel-start nil)
+  (sel-end nil)
+  (drag-anchor nil)
   ;; Active Tab-completion cycling state
   (completion-seed nil)
   (completion-index 0))
@@ -61,6 +67,72 @@
     (dolist (it (input-state-before state) col)
       (incf col (input-item-display-width it)))))
 
+(defun input-index->column (items idx)
+  "Visual column offset of item index IDX in ITEMS."
+  (let ((col 0))
+    (loop for it in items
+          for i from 0 below idx
+          do (incf col (input-item-display-width it)))
+    col))
+
+(defun input-column->index (items vcol)
+  "Map 0-based visual column VCOL to an item index in ITEMS (0 .. N)."
+  (let ((col 0))
+    (loop for it in items
+          for idx from 0
+          for w = (input-item-display-width it)
+          do (when (< vcol (+ col w))
+               (return-from input-column->index idx))
+             (incf col w))
+    (length items)))
+
+(defun input-set-cursor-index (state idx)
+  "Move the zipper cursor in STATE to item index IDX (clamped to 0 .. N)."
+  (let* ((items (input-state-items state))
+         (n (length items))
+         (pos (min n (max 0 idx))))
+    (setf (input-state-before state) (nreverse (subseq items 0 pos))
+          (input-state-after state) (subseq items pos))
+    nil))
+
+(defun input-selection-bounds (state)
+  "Return (values start end) half-open item indices if STATE has a non-empty selection, else (values nil nil)."
+  (let ((s (input-state-sel-start state))
+        (e (input-state-sel-end state)))
+    (if (and s e (< s e))
+        (values s e)
+        (values nil nil))))
+
+(defun input-clear-selection-state (state)
+  "Clear any active selection and drag state in STATE. Returns T if a selection was active."
+  (let ((had-sel (not (null (input-selection-bounds state)))))
+    (setf (input-state-sel-start state) nil
+          (input-state-sel-end state) nil
+          (input-state-drag-anchor state) nil)
+    had-sel))
+
+(defun input-clear-selection (modal)
+  "Clear any active text selection on MODAL. Returns T if a selection was cleared."
+  (let ((state (modal-data modal)))
+    (when state
+      (input-clear-selection-state state))))
+
+(defun input-delete-selection (state)
+  "Delete the active selection in STATE, placing cursor at its start. Returns T if deleted."
+  (multiple-value-bind (s e) (input-selection-bounds state)
+    (when (and s e (< s e))
+      (let* ((items (input-state-items state))
+             (n (length items))
+             (cs (min n (max 0 s)))
+             (ce (min n (max cs e))))
+        (setf (input-state-before state) (nreverse (subseq items 0 cs))
+              (input-state-after state) (subseq items ce)
+              (input-state-sel-start state) nil
+              (input-state-sel-end state) nil
+              (input-state-drag-anchor state) nil)
+        (reset-input-completion state)
+        t))))
+
 (defun input-items->spans (items)
   "Convert ITEMS into a list of (text attrs fg) spans for rendering in the input box."
   (let ((spans nil)
@@ -94,13 +166,16 @@
 
 (defun set-input-text (state text)
   "Replace STATE's buffer with plain string TEXT and move cursor to the end."
+  (input-clear-selection-state state)
   (setf (input-state-before state) (nreverse (coerce text 'list))
         (input-state-after state) nil))
 
 (defun clear-input-state (state)
-  "Reset STATE's buffer, paste counter, and completion cycling state."
+  "Reset STATE's buffer, paste counter, selection, and completion cycling state."
+  (input-clear-selection-state state)
   (setf (input-state-before state) nil
         (input-state-after state) nil
+        (input-state-view-start state) 0
         (input-state-next-paste-id state) 1)
   (reset-input-completion state))
 
@@ -157,6 +232,7 @@
   "Autocomplete (or cycle) slash commands and arguments in MODAL."
   (let ((state (modal-data modal)))
     (when (and state (input-plain-text-p state))
+      (input-clear-selection-state state)
       (let ((info (input-completion-info state)))
         (when info
           (let ((matches (getf info :matches))
@@ -216,13 +292,23 @@
          (let* ((items (input-state-items state))
                 (inner-w (- w 6))
                 (cursor-col (input-cursor-column state))
-                (view-start (max 0 (- cursor-col (max 0 (1- inner-w)))))
-                (view-end (+ view-start inner-w))
-                (visible-spans (slice-spans (input-items->spans items) view-start view-end)))
-           (render-styled-spans win visible-spans 1 4 inner-w)
-           (when active-p
-             (let ((disp-col (min (max 0 (- cursor-col view-start)) inner-w)))
-               (crt:move win 1 (+ 4 disp-col))))))
+                (view-start (max 0 (min (or (input-state-view-start state) 0) cursor-col))))
+           (when (>= cursor-col (+ view-start inner-w))
+             (setf view-start (max 0 (- cursor-col (max 0 (1- inner-w))))))
+           (setf (input-state-view-start state) view-start)
+           (let* ((view-end (+ view-start inner-w))
+                  (visible-spans (slice-spans (input-items->spans items) view-start view-end)))
+             (multiple-value-bind (sel-s sel-e) (input-selection-bounds state)
+               (let* ((vis-sel-s (and active-p sel-s
+                                      (max 0 (- (input-index->column items sel-s) view-start))))
+                      (vis-sel-e (and active-p sel-e
+                                      (min inner-w (- (input-index->column items sel-e) view-start)))))
+                 (if (and vis-sel-s vis-sel-e (< vis-sel-s vis-sel-e))
+                     (render-styled-spans win visible-spans 1 4 inner-w vis-sel-s vis-sel-e)
+                     (render-styled-spans win visible-spans 1 4 inner-w))))
+             (when active-p
+               (let ((disp-col (min (max 0 (- cursor-col view-start)) inner-w)))
+                 (crt:move win 1 (+ 4 disp-col)))))))
         ((and (>= h 3) (>= w 4))
          (crt:add-string win ">" :y 1 :x 2)
          (when active-p
@@ -242,39 +328,135 @@
 (defun input-delete-char (modal)
   (let ((state (modal-data modal)))
     (reset-input-completion state)
-    (pop (input-state-before state))))
+    (unless (input-delete-selection state)
+      (pop (input-state-before state)))))
+
+(defun input-delete-forward (modal)
+  (let ((state (modal-data modal)))
+    (reset-input-completion state)
+    (unless (input-delete-selection state)
+      (pop (input-state-after state)))))
 
 (defun input-move-left (modal)
   (let ((state (modal-data modal)))
     (reset-input-completion state)
-    (when (input-state-before state)
-      (push (pop (input-state-before state)) (input-state-after state)))))
+    (multiple-value-bind (s e) (input-selection-bounds state)
+      (declare (ignore e))
+      (if s
+          (progn
+            (input-clear-selection-state state)
+            (input-set-cursor-index state s))
+          (when (input-state-before state)
+            (push (pop (input-state-before state)) (input-state-after state)))))))
 
 (defun input-move-right (modal)
   (let ((state (modal-data modal)))
     (reset-input-completion state)
-    (when (input-state-after state)
-      (push (pop (input-state-after state)) (input-state-before state)))))
+    (multiple-value-bind (s e) (input-selection-bounds state)
+      (declare (ignore s))
+      (if e
+          (progn
+            (input-clear-selection-state state)
+            (input-set-cursor-index state e))
+          (when (input-state-after state)
+            (push (pop (input-state-after state)) (input-state-before state)))))))
 
 (defun input-insert-char (modal ch)
   (let ((state (modal-data modal)))
     (reset-input-completion state)
+    (input-delete-selection state)
     (push ch (input-state-before state))))
 
 (defun input-insert-paste (modal text)
-  "Insert bracketed pasted TEXT into MODAL.
+  "Insert bracketed pasted TEXT into MODAL, replacing any active selection.
    Short single-line pastes insert as plain characters; multi-line or long pastes
    collapse into an atomic PASTE-ITEM pill."
   (when (and text (plusp (length text)))
     (let ((state (modal-data modal))
           (multi-line (find #\Newline text)))
       (reset-input-completion state)
+      (input-delete-selection state)
       (if (and (not multi-line) (<= (length text) *paste-collapse-threshold*))
           (loop for ch across text do
             (push ch (input-state-before state)))
           (let ((pill (make-paste-pill (input-state-next-paste-id state) text)))
             (incf (input-state-next-paste-id state))
             (push pill (input-state-before state)))))))
+
+(defun input-screen->item-index (state win screen-y screen-x &key allow-outside-p)
+  "Map screen coordinate (SCREEN-Y, SCREEN-X) to an item index (0 .. N) in STATE/WIN, or NIL."
+  (let* ((wy (crt:position-y win))
+         (wx (crt:position-x win))
+         (wh (or (crt:height win) 0))
+         (ww (or (crt:width win) 0))
+         (ly (- screen-y wy))
+         (lx (- screen-x wx))
+         (inner-w (- ww 6)))
+    (when (and (>= wh 3) (plusp inner-w))
+      (when (or allow-outside-p
+                (and (<= 1 ly (- wh 2))
+                     (<= 2 lx (- ww 2))))
+        (let* ((items (input-state-items state))
+               (vs (max 0 (or (input-state-view-start state) 0))))
+          (when allow-outside-p
+            (cond
+              ((and (< lx 4) (plusp vs))
+               (decf vs)
+               (setf (input-state-view-start state) vs))
+              ((>= lx (+ 4 inner-w))
+               (let ((total-w (input-index->column items (length items))))
+                 (when (< (+ vs inner-w) (1+ total-w))
+                   (incf vs)
+                   (setf (input-state-view-start state) vs))))))
+          (let* ((rel-x (min inner-w (max 0 (- lx 4))))
+                 (vcol (+ vs rel-x)))
+            (input-column->index items vcol)))))))
+
+(defun input-mouse-press (modal ev)
+  "Place cursor at clicked position in Input MODAL and prime drag selection."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal)))
+    (when (and state win (typep ev 'crt:mouse-event))
+      (reset-input-completion state)
+      (input-clear-selection-state state)
+      (let ((idx (input-screen->item-index state win
+                                           (crt:position-y ev)
+                                           (crt:position-x ev)
+                                           :allow-outside-p nil)))
+        (when idx
+          (input-set-cursor-index state idx)
+          (setf (input-state-drag-anchor state) idx))))))
+
+(defun input-mouse-drag (modal ev)
+  "Update highlighted text selection while dragging inside Input MODAL."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal)))
+    (when (and state win (typep ev 'crt:mouse-event)
+               (input-state-drag-anchor state))
+      (let ((idx (input-screen->item-index state win
+                                           (crt:position-y ev)
+                                           (crt:position-x ev)
+                                           :allow-outside-p t)))
+        (when idx
+          (let* ((anchor (input-state-drag-anchor state))
+                 (n (length (input-state-items state))))
+            (if (= idx anchor)
+                (progn
+                  (setf (input-state-sel-start state) nil
+                        (input-state-sel-end state) nil)
+                  (input-set-cursor-index state idx))
+                (let* ((s (min anchor idx))
+                       (e (min n (1+ (max anchor idx)))))
+                  (setf (input-state-sel-start state) s
+                        (input-state-sel-end state) e)
+                  (input-set-cursor-index state (if (> idx anchor) e s))))))))))
+
+(defun input-mouse-release (modal ev)
+  "Finish drag selection in Input MODAL, leaving highlighted text selected for deletion or replacement."
+  (declare (ignore ev))
+  (let ((state (modal-data modal)))
+    (when state
+      (setf (input-state-drag-anchor state) nil))))
 
 (defun input-scroll-output (modals delta)
   "Scroll the active target output modal vertically by DELTA lines."
@@ -310,7 +492,12 @@
              (lambda (m &rest args)
                (declare (ignore args))
                (input-delete-char m))
-             "Delete character or paste pill before cursor")
+             "Delete selection, character, or paste pill before cursor")
+  (add-modal-binding modal :delete
+                     (lambda (m &rest args)
+                       (declare (ignore args))
+                       (input-delete-forward m))
+                     "Delete selection or character at cursor")
   (add-modal-binding modal :left
                      (lambda (m &rest args)
                        (declare (ignore args))
@@ -321,6 +508,21 @@
                        (declare (ignore args))
                        (input-move-right m))
                      "Move cursor right")
+  (add-modal-binding modal :button-1-press
+                     (lambda (m modals &optional ev &rest args)
+                       (declare (ignore modals args))
+                       (input-mouse-press m ev))
+                     "Move cursor to click")
+  (add-modal-binding modal :button-1-drag
+                     (lambda (m modals &optional ev &rest args)
+                       (declare (ignore modals args))
+                       (input-mouse-drag m ev))
+                     "Highlight input text")
+  (add-modal-binding modal :button-1-release
+                     (lambda (m modals &optional ev &rest args)
+                       (declare (ignore modals args))
+                       (input-mouse-release m ev))
+                     nil)
   (add-modal-binding modal :wheel-up
                      (lambda (m modals &rest args)
                        (declare (ignore m args))
@@ -349,10 +551,11 @@
                            (input-insert-paste m clip))))
                      "Paste from system clipboard")
   (add-modal-binding modal :escape
-                     (lambda (&rest args)
+                     (lambda (m &rest args)
                        (declare (ignore args))
-                       (throw 'tui-exit nil))
-                     "Exit the TUI"))
+                       (unless (input-clear-selection m)
+                         (throw 'tui-exit nil)))
+                     "Cancel selection or exit the TUI"))
 
 (defun create-input-modal (h w &key (y 0) (x 0)
                                     (on-submit #'handle-input)
