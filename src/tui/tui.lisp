@@ -188,7 +188,7 @@
       (if (slash-command-p trimmed)
           (let ((res (eval-slash-function trimmed modals)))
             (sync-active-session-conversation)
-            (add-modal-output (format nil "> ~a" disp) modals :markdown nil :output-id target-id)
+            (add-modal-prompt disp modals :output-id target-id :thinking nil)
             (when (and res (not (string= res "")))
               (add-modal-output (format nil "~a" res) modals :output-id target-id))
             (refresh-status-modal modals))

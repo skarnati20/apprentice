@@ -9,6 +9,12 @@
 (defparameter *thinking-line*
   '(:thinking (("[Thinking...]" (:bold) :cyan))))
 
+(defparameter *user-prompt-attrs* '(:bold)
+  "Croatoan attributes used to style user messages in the output transcript.")
+
+(defparameter *user-prompt-color* :magenta
+  "Croatoan foreground color used to style user messages in the output transcript.")
+
 (defparameter *stream-render-interval-ms* 40
   "Minimum interval in milliseconds between throttled markdown renders while streaming tokens.")
 
@@ -30,6 +36,12 @@
 (defun streaming-line-spans (line)
   (third line))
 
+(defun user-prompt-line-p (line)
+  (and (consp line) (eq (car line) :user-prompt)))
+
+(defun make-user-prompt-line (prompt)
+  (list :user-prompt prompt))
+
 (defun queued-line-p (line)
   (and (consp line) (eq (car line) :queued)))
 
@@ -37,8 +49,16 @@
   (list :queued prompt))
 
 (defun un-queue-line (queued-line)
-  "Promote a (:queued prompt) into a normal active prompt line."
-  (list (list (format nil "> ~a" (second queued-line)) nil nil)))
+  "Promote a (:queued prompt) into an active (:user-prompt prompt) line."
+  (make-user-prompt-line (second queued-line)))
+
+(defun prompt-text->lines (prompt)
+  "Split PROMPT into display lines with '> ' on the first line and '  ' on continuation lines."
+  (let* ((raw (if (stringp prompt) prompt (format nil "~a" prompt)))
+         (parts (uiop:split-string (normalize-newlines raw) :separator '(#\Newline))))
+    (loop for part in parts
+          for first-p = t then nil
+          collect (format nil "~a~a" (if first-p "> " "  ") part))))
 
 (defun tool-call-line-p (line)
   (and (consp line) (eq (car line) :tool-call)))
@@ -71,8 +91,8 @@
     (nreverse result)))
 
 (defun expand-tool-calls (items)
-  "Expand the last two :tool-call items (up to 20 output lines) and any live :streaming
-   buffer in ITEMS into displayable lines."
+  "Expand user prompts (with surrounding blank lines), the last two :tool-call items
+   (up to 20 output lines), and any live :streaming buffer in ITEMS into displayable lines."
   (let ((tool-indices nil))
     (loop for item in items
           for idx from 0 do
@@ -83,35 +103,52 @@
            (expanded-indices (if (> num-calls 2)
                                  (subseq tool-indices (- num-calls 2))
                                  tool-indices))
-           (out nil))
-      (loop for item in items
-            for idx from 0 do
-              (cond
-                ((tool-call-line-p item)
-                 (destructuring-bind (tag name args result) item
-                   (declare (ignore tag))
-                   (push (list :tool-call-header name args) out)
-                   (when (member idx expanded-indices)
-                     (when (and result (stringp result))
-                       (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) result)))
-                         (when (and (plusp (length trimmed)) (string/= trimmed "(no output)"))
-                           (let* ((all-lines (uiop:split-string trimmed :separator '(#\Newline)))
-                                  (count (length all-lines))
-                                  (shown (min 20 count)))
-                             (loop for l in (subseq all-lines 0 shown) do
-                               (push (list :tool-call-output l) out))
-                             (when (> count 20)
-                               (push (list :tool-call-output (format nil "... (+~d lines)" (- count 20)))
-                                     out)))))))))
-                ((streaming-line-p item)
-                 (let* ((text (streaming-line-text item))
-                        (spans (or (streaming-line-spans item)
-                                   (when (plusp (length text))
-                                     (parse-markdown-to-spans text)))))
-                   (dolist (span-line spans)
-                     (push span-line out))))
-                (t
-                 (push item out))))
+           (out nil)
+           (after-prompt-blank nil))
+      (flet ((push-line (line)
+               (if (and after-prompt-blank (null line))
+                   (setf after-prompt-blank nil)
+                   (progn
+                     (setf after-prompt-blank nil)
+                     (push line out))))
+             (emit-prompt (prompt line-tag)
+               (unless (and out (null (car out)))
+                 (push nil out))
+               (dolist (pl (prompt-text->lines prompt))
+                 (push (list line-tag pl) out))
+               (push nil out)
+               (setf after-prompt-blank t)))
+        (loop for item in items
+              for idx from 0 do
+                (cond
+                  ((user-prompt-line-p item)
+                   (emit-prompt (second item) :user-prompt-text))
+                  ((queued-line-p item)
+                   (emit-prompt (second item) :queued-text))
+                  ((tool-call-line-p item)
+                   (destructuring-bind (tag name args result) item
+                     (declare (ignore tag))
+                     (push-line (list :tool-call-header name args))
+                     (when (member idx expanded-indices)
+                       (when (and result (stringp result))
+                         (let ((trimmed (string-trim '(#\Space #\Tab #\Newline #\Return) result)))
+                           (when (and (plusp (length trimmed)) (string/= trimmed "(no output)"))
+                             (let* ((all-lines (uiop:split-string trimmed :separator '(#\Newline)))
+                                    (count (length all-lines))
+                                    (shown (min 20 count)))
+                               (loop for l in (subseq all-lines 0 shown) do
+                                 (push-line (list :tool-call-output l)))
+                               (when (> count 20)
+                                 (push-line (list :tool-call-output (format nil "... (+~d lines)" (- count 20))))))))))))
+                  ((streaming-line-p item)
+                   (let* ((text (streaming-line-text item))
+                          (spans (or (streaming-line-spans item)
+                                     (when (plusp (length text))
+                                       (parse-markdown-to-spans text)))))
+                     (dolist (span-line spans)
+                       (push-line span-line))))
+                  (t
+                   (push-line item)))))
       (nreverse out))))
 
 (defun expand-output-state-lines (state)
@@ -122,8 +159,14 @@
   (cond
     ((null line) nil)
     ((thinking-line-p line) (second line))
+    ((user-prompt-line-p line)
+     (list (list (format nil "> ~a" (second line)) *user-prompt-attrs* *user-prompt-color*)))
+    ((and (consp line) (eq (car line) :user-prompt-text))
+     (list (list (second line) *user-prompt-attrs* *user-prompt-color*)))
     ((queued-line-p line)
-     (list (list (format nil "> ~a" (second line)) '(:dim) :white)))
+     (list (list (format nil "> ~a" (second line)) '(:dim) *user-prompt-color*)))
+    ((and (consp line) (eq (car line) :queued-text))
+     (list (list (second line) '(:dim) *user-prompt-color*)))
     ((and (consp line) (eq (car line) :tool-call-header))
      (destructuring-bind (tag name args) line
        (declare (ignore tag))
@@ -179,16 +222,17 @@
 ;;;; Output Buffer Mutations
 
 
-(defun add-modal-prompt (prompt modals &key output-id)
-  "Add PROMPT to the target output modal. If already thinking/streaming, add as queued;
-   otherwise add as active prompt followed by [Thinking...]."
+(defun add-modal-prompt (prompt modals &key output-id (thinking t))
+  "Add PROMPT to the target output modal. When THINKING is true and the pane is
+   already thinking/streaming, add as queued; otherwise add as an active user prompt
+   (followed by [Thinking...] when THINKING is true)."
   (with-output-state (state modals output-id)
-    (let* ((busy (some #'active-reply-line-p (output-state-lines state)))
+    (let* ((busy (and thinking (some #'active-reply-line-p (output-state-lines state))))
            (new-line (if busy
                          (make-queued-line prompt)
-                         (list (list (format nil "> ~a" prompt) nil nil)))))
+                         (make-user-prompt-line prompt))))
       (setf (output-state-lines state)
-            (if busy
+            (if (or busy (not thinking))
                 (append (output-state-lines state) (list new-line))
                 (append (output-state-lines state) (list new-line (copy-tree *thinking-line*))))))))
 
