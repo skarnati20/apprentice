@@ -74,6 +74,20 @@
 (defun resize-key-p (key)
   (key-named-p key :resize))
 
+(defun read-wide-event-safely (win)
+  "Read a single wide event from WIN, safely dropping stray ncurses KEY_MOUSE events
+   without invoking Croatoan's get-mouse-event (which can error or overflow on macOS)."
+  (multiple-value-bind (ch fk) (crt::get-wide-char win)
+    (cond
+      ((= ch 0)
+       (make-instance 'crt:event :key nil :code 0))
+      ((and fk (= ch #o631)) ; KEY_MOUSE (409)
+       (make-instance 'crt:event :key nil :code ch))
+      (fk
+       (crt::get-key-event ch))
+      (t
+       (make-instance 'crt:event :key (code-char ch) :code ch)))))
+
 (defun enable-bracketed-paste ()
   "Enable terminal bracketed paste mode and register :paste-start / :paste-end keys."
   (ignore-errors
@@ -91,6 +105,79 @@
     (format *standard-output* "~c[?2004l" #\Escape)
     (finish-output *standard-output*)))
 
+(defun enable-sgr-mouse ()
+  "Enable terminal SGR button-event mouse tracking (clicks, drags, wheel) and register :sgr-mouse."
+  (ignore-errors
+    (crt:define-function-key (crt:make-key :name :sgr-mouse)
+                             (format nil "~c[<" #\Escape)))
+  (ignore-errors
+    (format *standard-output* "~c[?1002h~c[?1006h" #\Escape #\Escape)
+    (finish-output *standard-output*)))
+
+(defun disable-sgr-mouse ()
+  "Disable terminal SGR mouse tracking on TUI exit."
+  (ignore-errors
+    (format *standard-output* "~c[?1006l~c[?1002l~c[?1000l" #\Escape #\Escape #\Escape)
+    (finish-output *standard-output*)))
+
+(defun parse-sgr-mouse-key-name (cb press-p)
+  "Map SGR mouse button code CB and PRESS-P flag to a key name keyword, or NIL to ignore."
+  (let ((btn (logand cb #x43)) ; bits 0, 1, and 6 (64 for scroll wheel)
+        (drag-p (logtest cb 32)))
+    (cond
+      ((and (not press-p) (not drag-p) (= btn 0))
+       :button-1-release)
+      ((and press-p drag-p (= btn 0))
+       :button-1-drag)
+      ((and press-p (not drag-p))
+       (case btn
+         (0  :button-1-press)
+         (1  :button-2-press)
+         (2  :button-3-press)
+         (64 :wheel-up)
+         (65 :wheel-down)
+         (otherwise nil)))
+      (t nil))))
+
+(defun read-sgr-mouse-event (win)
+  "Read an SGR mouse sequence (<cb>;<cx>;<cy><M|m>) from WIN after ESC [ < has been consumed.
+   Returns a CRT:MOUSE-EVENT instance, or NIL if malformed or ignored."
+  (let ((nums (list 0 0 0))
+        (idx 0)
+        (has-digit nil)
+        (final nil))
+    (loop repeat 32
+          do (multiple-value-bind (ch fk) (crt::get-wide-char win)
+               (when (or fk (= ch 0))
+                 (return))
+               (let ((c (code-char ch)))
+                 (cond
+                   ((and (char<= #\0 c) (char<= c #\9))
+                    (setf (nth idx nums) (+ (* (nth idx nums) 10)
+                                            (- ch (char-code #\0)))
+                          has-digit t))
+                   ((and (char= c #\;) has-digit (< idx 2))
+                    (incf idx)
+                    (setf has-digit nil))
+                   ((or (char= c #\M) (char= c #\m))
+                    (when (and (= idx 2) has-digit)
+                      (setf final c))
+                    (return))
+                   (t
+                    (return))))))
+    (when final
+      (destructuring-bind (cb cx cy) nums
+        (let ((name (parse-sgr-mouse-key-name cb (char= final #\M))))
+          (when name
+            (make-instance 'crt:mouse-event
+                           :key (crt:make-key :name name
+                                              :shift (logtest cb 4)
+                                              :alt   (logtest cb 8)
+                                              :ctrl  (logtest cb 16))
+                           :code 0
+                           :y (max 0 (1- cy))
+                           :x (max 0 (1- cx)))))))))
+
 (defun read-bracketed-paste (win)
   "Read characters from WIN until :paste-end arrives, normalizing CR/CRLF to LF."
   (let ((raw
@@ -99,11 +186,13 @@
               (unwind-protect
                   (progn
                     (ignore-errors (setf (crt:input-blocking win) t))
-                    (loop for ev = (crt:get-wide-event win)
+                    (loop for ev = (read-wide-event-safely win)
                           for k = (and ev (if (typep ev 'crt:event) (crt:event-key ev) ev))
                           while k
                           until (key-named-p k :paste-end)
                           do (cond
+                               ((key-named-p k :sgr-mouse)
+                                (read-sgr-mouse-event win))
                                ((characterp k)
                                 (when (or (char= k #\Return)
                                           (char= k #\Newline)
@@ -214,6 +303,32 @@
 ;;;; Event Dispatch & Main Loop
 
 
+(defun dispatch-mouse-event (mev active modals)
+  "Dispatch a parsed CRT:MOUSE-EVENT MEV to the appropriate modal handler."
+  (if (null mev)
+      (values nil nil)
+      (let* ((mkey (crt:event-key mev))
+             (wheel-p (or (key-named-p mkey :wheel-up)
+                          (key-named-p mkey :wheel-down)))
+             (hovered (and wheel-p
+                           (modal-click-switch-p active)
+                           (find-modal-at modals
+                                          (crt:position-y mev)
+                                          (crt:position-x mev))))
+             (hovered-handler (and hovered
+                                   (not (eq hovered active))
+                                   (find-handler-for-key (modal-keymap hovered) mkey))))
+        (if (and hovered-handler (not (eq hovered-handler :prefix)))
+            (values (funcall hovered-handler hovered modals mev) t)
+            (let ((handler (find-handler-for-key (modal-keymap active) mkey)))
+              (cond
+                ((eq handler :prefix)
+                 (values nil nil))
+                (handler
+                 (values (funcall handler active modals mev) t))
+                (t
+                 (values nil nil))))))))
+
 (defun dispatch-event (scr active modals)
   "Poll for a single input event on ACTIVE's window and dispatch it.
    Returns (values action handled-p) where HANDLED-P is T when an event was processed."
@@ -221,7 +336,7 @@
          (target-win (if (and win (open-stream-p win)) win scr)))
     (unless (numberp (crt:input-blocking target-win))
       (setf (crt:input-blocking target-win) *tui-poll-interval-ms*))
-    (let* ((ev (crt:get-wide-event target-win))
+    (let* ((ev (read-wide-event-safely target-win))
            (key (and ev (if (typep ev 'crt:event) (crt:event-key ev) ev))))
       (if (null key)
           (values nil nil)
@@ -229,6 +344,8 @@
             ((resize-key-p key)
              (resize-modals scr modals)
              (values nil t))
+            ((key-named-p key :sgr-mouse)
+             (dispatch-mouse-event (read-sgr-mouse-event target-win) active modals))
             ((key-named-p key :paste-start)
              (let ((pasted (read-bracketed-paste target-win))
                    (paste-fn (modal-on-paste-fn active)))
@@ -241,7 +358,7 @@
                  ((eq handler :prefix)
                   (values nil nil))
                  (handler
-                  (values (funcall handler active modals) t))
+                  (values (funcall handler active modals ev) t))
                  ((and (modal-on-char-fn active)
                        (characterp key)
                        (graphic-char-p key))
@@ -286,8 +403,12 @@
                           (cond
                             (custom-handled-p
                              (setf modals next-modals))
+                            ((and (consp action) (eq (car action) :focus-modal))
+                             (setf modals (switch-modal-to (second action) modals)))
                             ((consp action)
                              (setf modals action)))))
+                       ((and (consp action) (eq (car action) :focus-modal))
+                        (setf modals (switch-modal-to (second action) modals)))
                        ((consp action)
                         (setf modals action))
                        (t nil))
@@ -300,6 +421,7 @@
     (consume-tui-redraw)
     (when (and scr (fboundp 'crt:cursor-visible-p))
       (ignore-errors (setf (crt:cursor-visible-p scr) t)))
+    (disable-sgr-mouse)
     (disable-bracketed-paste)
     (ignore-errors (crt:set-mouse-event nil))
     (when on-exit
@@ -313,6 +435,7 @@
                         :enable-colors t)
     (ignore-errors (crt:set-mouse-event nil))
     (enable-bracketed-paste)
+    (enable-sgr-mouse)
     (run-loop scr (funcall init-fn scr)
               :action-handler action-handler
               :on-exit on-exit)))

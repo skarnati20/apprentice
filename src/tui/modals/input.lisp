@@ -276,6 +276,16 @@
             (incf (input-state-next-paste-id state))
             (push pill (input-state-before state)))))))
 
+(defun input-scroll-output (modals delta)
+  "Scroll the active target output modal vertically by DELTA lines."
+  (let ((target (or (find-modal (workspace-active-output-id) modals)
+                    (find-if (lambda (m)
+                               (and (output-modal-p m)
+                                    (modal-visible-p m)))
+                             modals))))
+    (when target
+      (text-view-scroll-viewport target delta))))
+
 
 ;;;; Bindings & Constructor
 
@@ -311,6 +321,16 @@
                        (declare (ignore args))
                        (input-move-right m))
                      "Move cursor right")
+  (add-modal-binding modal :wheel-up
+                     (lambda (m modals &rest args)
+                       (declare (ignore m args))
+                       (input-scroll-output modals (- *mouse-scroll-lines*)))
+                     "Scroll active output up")
+  (add-modal-binding modal :wheel-down
+                     (lambda (m modals &rest args)
+                       (declare (ignore m args))
+                       (input-scroll-output modals *mouse-scroll-lines*))
+                     "Scroll active output down")
   (add-modal-binding modal (code-char 12)
                      (lambda (&rest args)
                        (declare (ignore args))
@@ -357,4 +377,5 @@
                                 (when (and w st)
                                   (render-input-window w st active-p :title-fn title-fn)))))))
     (set-input-bindings modal :on-submit on-submit)
+    (enable-click-switch-binding modal)
     modal))

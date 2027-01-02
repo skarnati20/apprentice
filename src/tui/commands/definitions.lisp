@@ -21,6 +21,10 @@
      (let* ((name (crt:key-name key))
             (base (cond
                     ((eq name :escape) "Esc")
+                    ((or (eq name :button-1-press) (eq name :button-1-click)) "Left-Click")
+                    ((eq name :button-1-drag) "Left-Drag")
+                    ((eq name :wheel-up) "Scroll-Up")
+                    ((eq name :wheel-down) "Scroll-Down")
                     ((keywordp name) (string-capitalize (symbol-name name)))
                     ((characterp name) (format-single-key name))
                     (t (format nil "~a" name)))))
@@ -43,6 +47,10 @@
     ((keywordp key)
      (cond
        ((eq key :escape) "Esc")
+       ((or (eq key :button-1-press) (eq key :button-1-click)) "Left-Click")
+       ((eq key :button-1-drag) "Left-Drag")
+       ((eq key :wheel-up) "Scroll-Up")
+       ((eq key :wheel-down) "Scroll-Down")
        (t (string-capitalize (symbol-name key)))))
     (t (format nil "~a" key))))
 

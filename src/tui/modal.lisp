@@ -10,6 +10,8 @@
 (defvar *active-modals* nil)
 (defparameter *tui-poll-interval-ms* 25
   "Input polling timeout in milliseconds used by the main TUI event loop.")
+(defparameter *mouse-scroll-lines* 3
+  "Number of lines scrolled per mouse wheel notch.")
 
 
 ;;;; Drawing & Window Helpers
@@ -82,6 +84,7 @@
   (keybind-docs nil)
   (text-p nil)
   (activatable-p t)
+  (click-switch-p nil)
   data
   render-fn
   geometry-fn
@@ -92,16 +95,18 @@
 (defun add-global-binding (keybind fn &optional (description ""))
   "Bind KEYBIND to FN on *GLOBAL-KEYMAP* and record DESCRIPTION for /keybinds."
   (crt:bind *global-keymap* keybind fn)
-  (setf *global-keybind-docs*
-        (append *global-keybind-docs*
-                (list (list keybind (or description ""))))))
+  (when description
+    (setf *global-keybind-docs*
+          (append *global-keybind-docs*
+                  (list (list keybind description))))))
 
 (defun add-modal-binding (modal keybind fn &optional (description ""))
   (let ((keymap (modal-keymap modal)))
     (crt:bind keymap keybind fn)
-    (setf (modal-keybind-docs modal)
-          (append (modal-keybind-docs modal)
-                  (list (list keybind (or description "")))))))
+    (when description
+      (setf (modal-keybind-docs modal)
+            (append (modal-keybind-docs modal)
+                    (list (list keybind description)))))))
 
 (defun bind-keys (modal key-specs fn &optional (description ""))
   "Bind every key spec in KEY-SPECS on MODAL to FN with DESCRIPTION."
@@ -122,6 +127,50 @@
   (and (modal-p modal)
        (or (null (modal-visible-fn modal))
            (funcall (modal-visible-fn modal) modal))))
+
+(defun point-in-modal-p (modal y x)
+  "Return T if screen coordinate (Y, X) falls inside MODAL's visible window."
+  (let ((win (and (modal-p modal) (modal-window modal))))
+    (when (and win (open-stream-p win) (modal-visible-p modal))
+      (let ((wy (crt:position-y win))
+            (wx (crt:position-x win))
+            (wh (crt:height win))
+            (ww (crt:width win)))
+        (and (<= wy y (1- (+ wy wh)))
+             (<= wx x (1- (+ wx ww))))))))
+
+(defun find-modal-at (modals y x)
+  "Return the topmost visible modal containing screen coordinate (Y, X), or NIL."
+  (find-if (lambda (m) (point-in-modal-p m y x)) modals))
+
+(defun find-clickable-modal-at (modals y x)
+  "Return the topmost visible, activatable modal with CLICK-SWITCH-P at (Y, X), or NIL."
+  (find-if (lambda (m)
+             (and (modal-activatable-p m)
+                  (modal-click-switch-p m)
+                  (point-in-modal-p m y x)))
+           modals))
+
+(defun enable-click-switch-binding (modal)
+  "Allow left-clicking on an inactive click-switchable modal to switch focus.
+   Clicks on the active modal itself delegate to any existing :BUTTON-1-PRESS handler."
+  (setf (modal-click-switch-p modal) t)
+  (let ((existing (crt::get-event-handler (modal-keymap modal)
+                                          (crt:make-key :name :button-1-press))))
+    (add-modal-binding modal :button-1-press
+                       (lambda (active modals &optional ev &rest args)
+                         (when (typep ev 'crt:mouse-event)
+                           (let ((target (find-clickable-modal-at modals
+                                                                  (crt:position-y ev)
+                                                                  (crt:position-x ev))))
+                             (cond
+                               ((and target (not (eq target active)))
+                                (throw 'modal-action
+                                  (list :focus-modal (modal-id target))))
+                               ((and existing (functionp existing))
+                                (apply existing active modals ev args))))))
+                       "Focus clicked modal"))
+  modal)
 
 (defun push-modal (modal modals)
   (cons modal modals))

@@ -389,4 +389,5 @@
                                                            :label (output-modal-label m)
                                                            :targeted-p (output-modal-targeted-p m))))))))
     (set-text-view-bindings modal :closable-p nil)
+    (enable-click-switch-binding modal)
     modal))

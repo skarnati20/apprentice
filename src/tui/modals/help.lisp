@@ -200,6 +200,16 @@
                        (declare (ignore args))
                        (help-move-selection m (help-visible-rows (modal-window m))))
                      "Scroll down one page")
+  (add-modal-binding modal :wheel-up
+                     (lambda (m &rest args)
+                       (declare (ignore args))
+                       (help-move-selection m (- *mouse-scroll-lines*)))
+                     "Scroll up")
+  (add-modal-binding modal :wheel-down
+                     (lambda (m &rest args)
+                       (declare (ignore args))
+                       (help-move-selection m *mouse-scroll-lines*))
+                     "Scroll down")
   (when on-select
     (bind-keys modal (list #\newline #\return)
                (lambda (m modals &rest args)

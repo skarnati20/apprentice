@@ -32,6 +32,8 @@
   ;; WYSIWYG copy-selection state
   (mark-row nil)
   (mark-col nil)
+  (drag-start-row nil)
+  (drag-start-col nil)
   (copy-notice nil)
   ;; Display configuration
   (label "Text")
@@ -49,6 +51,8 @@
         (text-view-state-cursor-col state) 0
         (text-view-state-mark-row state) nil
         (text-view-state-mark-col state) nil
+        (text-view-state-drag-start-row state) nil
+        (text-view-state-drag-start-col state) nil
         (text-view-state-copy-notice state) nil)
   (when follow-p-supplied
     (setf (text-view-state-follow-p state) follow-p))
@@ -302,6 +306,37 @@
                     (text-view-state-follow-p state) (and (= next-row max-row)
                                                           (null (text-view-state-mark-row state)))))))))))
 
+(defun text-view-scroll-viewport (modal delta)
+  "Scroll the text-view viewport vertically by DELTA lines, keeping cursor inside viewport."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal)))
+    (when state
+      (bt:with-lock-held (*output-lock*)
+        (let* ((vec (text-view-display-vector state win))
+               (n (length vec))
+               (max-row (max 0 (1- n)))
+               (footer-p (not (null (text-view-state-footer-fn state))))
+               (inner-h (max 1 (text-view-viewport-height win footer-p)))
+               (max-top (max 0 (- n inner-h))))
+          (setf (text-view-state-copy-notice state) nil)
+          (when (plusp n)
+            (when (text-view-state-follow-p state)
+              (setf (text-view-state-view-top state) max-top
+                    (text-view-state-cursor-row state) max-row))
+            (let* ((cur-top (min (max 0 (text-view-state-view-top state)) max-top))
+                   (next-top (min max-top (max 0 (+ cur-top delta))))
+                   (cur-row (min (max 0 (text-view-state-cursor-row state)) max-row))
+                   (next-row (cond
+                               ((< cur-row next-top) next-top)
+                               ((>= cur-row (+ next-top inner-h))
+                                (min max-row (1- (+ next-top inner-h))))
+                               (t cur-row))))
+              (setf (text-view-state-view-top state) next-top
+                    (text-view-state-cursor-row state) next-row
+                    (text-view-state-follow-p state) (and (= next-top max-top)
+                                                          (> delta 0)
+                                                          (null (text-view-state-mark-row state)))))))))))
+
 (defun text-view-move-horizontal (modal delta)
   "Move the text-view cursor horizontally by DELTA columns within the current line."
   (let* ((state (modal-data modal))
@@ -347,6 +382,8 @@
         (let ((had-mark (not (null (text-view-state-mark-row state)))))
           (setf (text-view-state-mark-row state) nil
                 (text-view-state-mark-col state) nil
+                (text-view-state-drag-start-row state) nil
+                (text-view-state-drag-start-col state) nil
                 (text-view-state-copy-notice state) nil)
           had-mark)))))
 
@@ -373,7 +410,9 @@
                 (setf text (extract-selected-text vec sr sc er ec)
                       line-count (1+ (- er sr))
                       (text-view-state-mark-row state) nil
-                      (text-view-state-mark-col state) nil))))))
+                      (text-view-state-mark-col state) nil
+                      (text-view-state-drag-start-row state) nil
+                      (text-view-state-drag-start-col state) nil))))))
       (when text
         (let ((ok (copy-to-system-clipboard text)))
           (bt:with-lock-held (*output-lock*)
@@ -382,6 +421,103 @@
                       (format nil "Copied ~d line~:p (~d chars)" line-count (length text))
                       "Clipboard copy failed"))))))))
 
+
+(defun text-view-screen->buffer-pos (state win vec screen-y screen-x &key allow-scroll-p)
+  "Map terminal coordinate (SCREEN-Y, SCREEN-X) to (values row col) inside STATE/WIN.
+   When ALLOW-SCROLL-P is true, dragging past the top/bottom edge scrolls by 1 line."
+  (let* ((n (length vec))
+         (wy (crt:position-y win))
+         (wx (crt:position-x win))
+         (ww (or (crt:width win) 0))
+         (footer-p (not (null (text-view-state-footer-fn state))))
+         (inner-h (max 1 (text-view-viewport-height win footer-p)))
+         (max-row (max 0 (1- n)))
+         (max-top (max 0 (- n inner-h)))
+         (ly (- screen-y wy))
+         (lx (- screen-x wx)))
+    (when (plusp n)
+      (when (text-view-state-follow-p state)
+        (setf (text-view-state-view-top state) max-top
+              (text-view-state-cursor-row state) max-row))
+      (let ((top (min (max 0 (text-view-state-view-top state)) max-top)))
+        (cond
+          ((and (not allow-scroll-p)
+                (or (< ly 1) (> ly inner-h) (< lx 1) (>= lx (1- ww))))
+           (values nil nil))
+          (t
+           (when allow-scroll-p
+             (cond
+               ((and (< ly 1) (plusp top))
+                (decf top)
+                (setf (text-view-state-view-top state) top))
+               ((and (> ly inner-h) (< top max-top))
+                (incf top)
+                (setf (text-view-state-view-top state) top))))
+           (let* ((clamped-ly (min inner-h (max 1 ly)))
+                  (row (min max-row (max 0 (+ top (- clamped-ly 1)))))
+                  (line-len (length (cdr (aref vec row))))
+                  (max-col (if (plusp line-len) (1- line-len) 0))
+                  (col (min max-col (max 0 (- lx 2)))))
+             (values row col))))))))
+
+(defun text-view-mouse-press (modal ev)
+  "Place cursor at the clicked position inside MODAL and prime drag selection."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal)))
+    (when (and state win (typep ev 'crt:mouse-event))
+      (bt:with-lock-held (*output-lock*)
+        (let ((vec (text-view-display-vector state win)))
+          (multiple-value-bind (row col)
+              (text-view-screen->buffer-pos state win vec
+                                            (crt:position-y ev)
+                                            (crt:position-x ev)
+                                            :allow-scroll-p nil)
+            (setf (text-view-state-copy-notice state) nil
+                  (text-view-state-mark-row state) nil
+                  (text-view-state-mark-col state) nil)
+            (if row
+                (setf (text-view-state-cursor-row state) row
+                      (text-view-state-cursor-col state) col
+                      (text-view-state-drag-start-row state) row
+                      (text-view-state-drag-start-col state) col
+                      (text-view-state-follow-p state) nil)
+                (setf (text-view-state-drag-start-row state) nil
+                      (text-view-state-drag-start-col state) nil))))))))
+
+(defun text-view-mouse-drag (modal ev)
+  "Update live copy-selection highlight while dragging inside MODAL."
+  (let* ((state (modal-data modal))
+         (win (modal-window modal)))
+    (when (and state win (typep ev 'crt:mouse-event)
+               (text-view-state-drag-start-row state))
+      (bt:with-lock-held (*output-lock*)
+        (let ((vec (text-view-display-vector state win))
+              (start-row (text-view-state-drag-start-row state))
+              (start-col (or (text-view-state-drag-start-col state) 0)))
+          (multiple-value-bind (row col)
+              (text-view-screen->buffer-pos state win vec
+                                            (crt:position-y ev)
+                                            (crt:position-x ev)
+                                            :allow-scroll-p t)
+            (when row
+              (setf (text-view-state-copy-notice state) nil
+                    (text-view-state-cursor-row state) row
+                    (text-view-state-cursor-col state) col
+                    (text-view-state-follow-p state) nil)
+              (if (and (= row start-row) (= col start-col))
+                  (setf (text-view-state-mark-row state) nil
+                        (text-view-state-mark-col state) nil)
+                  (setf (text-view-state-mark-row state) start-row
+                        (text-view-state-mark-col state) start-col)))))))))
+
+(defun text-view-mouse-release (modal ev)
+  "Finish mouse drag selection, leaving any highlighted region active for Enter to copy."
+  (declare (ignore ev))
+  (let ((state (modal-data modal)))
+    (when state
+      (bt:with-lock-held (*output-lock*)
+        (setf (text-view-state-drag-start-row state) nil
+              (text-view-state-drag-start-col state) nil)))))
 
 ;;;; Bindings & Popup Constructor
 
@@ -427,6 +563,31 @@
                               (step (if win (max 1 (text-view-viewport-height win footer-p)) 10)))
                          (text-view-move-vertical m step)))
                      "Scroll down one page")
+  (add-modal-binding modal :wheel-up
+                     (lambda (m &rest args)
+                       (declare (ignore args))
+                       (text-view-scroll-viewport m (- *mouse-scroll-lines*)))
+                     "Scroll viewport up")
+  (add-modal-binding modal :wheel-down
+                     (lambda (m &rest args)
+                       (declare (ignore args))
+                       (text-view-scroll-viewport m *mouse-scroll-lines*))
+                     "Scroll viewport down")
+  (add-modal-binding modal :button-1-press
+                     (lambda (m modals &optional ev &rest args)
+                       (declare (ignore modals args))
+                       (text-view-mouse-press m ev))
+                     "Move cursor to click")
+  (add-modal-binding modal :button-1-drag
+                     (lambda (m modals &optional ev &rest args)
+                       (declare (ignore modals args))
+                       (text-view-mouse-drag m ev))
+                     "Highlight text (Enter to copy)")
+  (add-modal-binding modal :button-1-release
+                     (lambda (m modals &optional ev &rest args)
+                       (declare (ignore modals args))
+                       (text-view-mouse-release m ev))
+                     nil)
   (add-modal-binding modal #\Space
                      (lambda (m &rest args)
                        (declare (ignore args))
