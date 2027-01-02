@@ -153,7 +153,7 @@ resolve_latest_version() {
 
   # First try redirect resolution to avoid GitHub API rate limits
   if [ "${DOWNLOADER}" = "curl" ]; then
-    effective_url="$(curl -fsSL -o /dev/null -w '%{url_effective}' "${GITHUB_URL}/releases/latest" 2>/dev/null || true)"
+    effective_url="$(curl -fsSL --connect-timeout 10 -o /dev/null -w '%{url_effective}' "${GITHUB_URL}/releases/latest" 2>/dev/null || true)"
     case "${effective_url}" in
       */releases/tag/*)
         latest_tag="${effective_url##*/releases/tag/}"
@@ -166,9 +166,9 @@ resolve_latest_version() {
   # Fallback to GitHub Releases API
   if [ -z "${latest_tag}" ]; then
     if [ "${DOWNLOADER}" = "curl" ]; then
-      api_body="$(curl -fsSL -H "Accept: application/vnd.github+json" "${API_URL}/releases/latest" 2>/dev/null || true)"
+      api_body="$(curl -fsSL --connect-timeout 10 -H "Accept: application/vnd.github+json" "${API_URL}/releases/latest" 2>/dev/null || true)"
     else
-      api_body="$(wget -qO- --header="Accept: application/vnd.github+json" "${API_URL}/releases/latest" 2>/dev/null || true)"
+      api_body="$(wget -qO- --connect-timeout=10 --header="Accept: application/vnd.github+json" "${API_URL}/releases/latest" 2>/dev/null || true)"
     fi
     latest_tag="$(printf '%s' "${api_body}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   fi
@@ -201,9 +201,17 @@ download_file() {
   url="$1"
   dest="$2"
   if [ "${DOWNLOADER}" = "curl" ]; then
-    curl -fsSL --retry 3 -o "${dest}" "${url}"
+    if [ -t 2 ]; then
+      curl -fL# --connect-timeout 10 --retry 3 -o "${dest}" "${url}"
+    else
+      curl -fsSL --connect-timeout 10 --retry 3 -o "${dest}" "${url}"
+    fi
   else
-    wget -qO "${dest}" "${url}"
+    if [ -t 2 ]; then
+      wget --connect-timeout=10 -q --show-progress -O "${dest}" "${url}"
+    else
+      wget --connect-timeout=10 -qO "${dest}" "${url}"
+    fi
   fi
 }
 

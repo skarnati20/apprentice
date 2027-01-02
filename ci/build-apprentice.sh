@@ -44,7 +44,7 @@ sbcl --noinform --non-interactive \
      --eval '(ql:quickload :deploy)' \
      --eval '(asdf:load-asd (truename "apprentice.asd"))' \
      --eval '(ql:quickload :apprentice/bin)' \
-     --eval '(asdf:operate :deploy-op :apprentice/bin :force t)'
+     --eval '(asdf:operate :deploy-console-op :apprentice/bin :force t)'
 
 if [ ! -f "${REPO_ROOT}/bin/apprentice" ]; then
   echo "Error: bin/apprentice was not generated!" >&2
